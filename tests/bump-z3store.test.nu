@@ -455,6 +455,14 @@ def test-command-output [] {
   print "PASS: an ambiguous failure suppresses the entire folded header"
 }
 
+def check-pr-link [name: string, output: string, expected: record] {
+  let fault = {lookups: [bump], code: 0, stdout: $output}
+  let input = {DISPATCH_TAG: "v0.4.0", DISPATCH_VERSION: "0.4.0", STUB_FAULT: ($fault | to json -r)}
+  let result = (run-case $name $input --workflow)
+  assert-true ($result.exit_code == 0 and $result.stderr == "") $"($name) failed to bump"
+  assert-true (($result.stdout | str trim) == ($expected | to json -r)) $"($name) reported the wrong PR"
+}
+
 def test-github-output [] {
   let pr = "https://github.com/Eugene3dotdev/homebrew-tap/pull/99"
   let url = "https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v0.4.0.tar.gz"
@@ -470,10 +478,44 @@ def test-github-output [] {
     $"($pr)x"
     $"x($pr)"
   ] | str join " "
-  let no_pr = {lookups: [bump], code: 0, stdout: $invalid}
-  let result = (run-case "invalid-links" ($dispatch | merge {STUB_FAULT: ($no_pr | to json -r)}) --workflow)
-  assert-true ($result.exit_code == 0 and $result.stderr == "" and ($result.stdout | str trim) == ($verified | to json -r)) "unexpected PR link"
-  print "PASS: unrelated and malformed PR links are omitted"
+  let later = "https://github.com/Eugene3dotdev/homebrew-tap/pull/101"
+  for item in [
+    [name text];
+    [invalid-links $invalid]
+    [hyphen $"($pr)-fixture-only"]
+    [dot $"($pr).invalid"]
+    [embedded $"https://other.invalid/?return=($pr)"]
+    [broken $"($pr)-broken"]
+    [unknown-page $"($pr)/files-extra"]
+    [mismatched ("<" + $pr + ")")]
+    [bad-escape $"($pr)?q=%zz"]
+    [two-fragments $"($pr)#one#two"]
+  ] {
+    check-pr-link $item.name $item.text $verified
+    check-pr-link $"($item.name)-then-valid" $"($item.text)\n($later)" ($verified | insert pr $later)
+    print $"PASS: ($item.name) neither supplies a PR nor hides the next link"
+  }
+
+  for item in [
+    [name text];
+    [bare $pr]
+    [query $"($pr)?q=one%20two&w=1"]
+    [fragment $"($pr)#discussion_r42"]
+    [files $"($pr)/files"]
+    [commits $"($pr)/commits"]
+    [checks $"($pr)/checks"]
+    [combined $"<($pr)/files?diff=split#diff-123>,"]
+    [parentheses ("(" + $pr + ").")]
+    [quoted ('"' + $pr + '"')]
+    [apostrophes ("'" + $pr + "'")]
+    [backticks ("`" + $pr + "`")]
+    [brackets $"[($pr)]"]
+    [punctuation $"($pr)."]
+    [tab $"created\t(ansi green)($pr)(ansi reset)!"]
+  ] {
+    check-pr-link $item.name $"($item.text) ($later)" ($verified | insert pr $pr)
+    print $"PASS: ($item.name) reports the first canonical tap PR link"
+  }
 
   for item in [
     {scheme: "github_pat_", body: ("11ABCDEF0123456789ABCD_" + ("Z" | fill -c "Z" -w 59))}

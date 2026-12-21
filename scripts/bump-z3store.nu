@@ -55,15 +55,30 @@ export def safe-output [secrets: list] {
   $text | str replace -ar '[[\p{C}&&[^\u{200D}]]\s\u{FFFD}]+' ' ' | str trim | str substring -g 0..<512
 }
 
+# Validate a whole whitespace-delimited token. Reserve quotes and brackets
+# for matched display pairs, even around a query or fragment.
+def tap-pr [stdout: string] {
+  let component = '(?:[A-Za-z0-9._~!$&*+,;=:@/?-]|%[0-9A-Fa-f]{2})*'
+  let pattern = (r#'\A(?<left>[(<"'`\[]?)'#
+    + '(?<pr>https://github\.com/' + $tap + '/pull/[1-9][0-9]*)'
+    + '(?:/(?:files|commits|checks))?'
+    + '(?:\?' + $component + ')?(?:#' + $component + ')?'
+    + r#'(?<right>[)>"'`\]]?)[.,;:!]*\z'#)
+
+  # Preserve tabs and carriage returns that ansi strip would delete.
+  $stdout | str replace -ar '\s+' ' ' | ansi strip | split row ' '
+    | parse --regex $pattern
+    | where {|m| ($m.left + $m.right) in ['' '()' '<>' '""' "''" '``' '[]'] }
+    | get -o 0.pr
+}
+
 # Homebrew may print arbitrary text, including transformed credentials. Only
 # the canonical tap PR link can contribute to the verified source summary.
 def bump-summary [source: record, stdout: any, dry_run: bool] {
   let fields = {formula: $formula, url: $source.url, sha256: $source.digest}
   if $dry_run { return ({dry-run: true} | merge $fields) }
   if ($stdout | describe) == "string" {
-    let pr = ($stdout | ansi strip
-      | parse --regex '\b(?<pr>https://github\.com/Eugene3dotdev/homebrew-tap/pull/[1-9][0-9]*)\b'
-      | get -o 0.pr)
+    let pr = (tap-pr $stdout)
     if $pr != null {
       return ($fields | insert pr $pr)
     }
