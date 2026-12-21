@@ -7,19 +7,28 @@ let bump_script = ($repo_root | path join "scripts" "bump-z3store.nu")
 let workflow_path = ($repo_root | path join ".github" "workflows" "bump.yml")
 let nu_bin = $nu.current-exe
 let nu_dir = ($nu_bin | path dirname)
-let stub_root = ($repo_root | path join ".bump-test-stubs")
+let stub_root = (mktemp -d -p $repo_root ".bump-test-stubs.XXXXXXXX")
 let stub_bin = ($stub_root | path join "bin")
 
 def make-stubs [] {
-  if ($stub_root | path exists) {
-    rm -rf $stub_root
-  }
   mkdir $stub_bin
 
   let brew_stub = ($stub_bin | path join "brew")
   let gh_stub = ($stub_bin | path join "gh")
 
-  let brew_src = '#!/usr/bin/env nu
+  let preamble = '#!/usr/bin/env nu
+def respond [lookup: string, payload: string] {
+  let fault = ($env.STUB_FAULT | from json)
+  if $lookup in $fault.lookups {
+    let stdout = ($fault.stdout? | default $payload)
+    if $stdout != "" { print $stdout }
+    if $fault.code != 0 { print -e $"stubbed ($lookup) failure" }
+    exit $fault.code
+  }
+  print $payload
+}
+'
+  let brew_src = $preamble + '
 def --wrapped main [...args] {
   let log = ($env.STUB_LOG? | default "")
   if ($log | is-not-empty) {
@@ -34,11 +43,11 @@ def --wrapped main [...args] {
   match $sub {
     "livecheck" => {
       let v = ($env.STUB_LIVECHECK_VERSION? | default "0.4.0")
-      print ([{ version: { latest: $v } }] | to json --raw)
+      respond "livecheck" ([{ version: { latest: $v } }] | to json --raw)
     }
     "info" => {
       let v = ($env.STUB_CURRENT_VERSION? | default "0.3.1")
-      print ({ formulae: [{ versions: { stable: $v } }] } | to json --raw)
+      respond "info" ({ formulae: [{ versions: { stable: $v } }] } | to json --raw)
     }
     "bump-formula-pr" => {
       print "https://github.com/Eugene3dotdev/homebrew-tap/pull/999"
@@ -51,7 +60,7 @@ def --wrapped main [...args] {
 }
 '
 
-  let gh_src = '#!/usr/bin/env nu
+  let gh_src = $preamble + '
 def --wrapped main [...args] {
   let log = ($env.STUB_LOG? | default "")
   if ($log | is-not-empty) {
@@ -66,9 +75,9 @@ def --wrapped main [...args] {
   match $sub {
     "pr" => {
       if ($args | any { |a| $a == "--head" }) {
-        print ($env.STUB_OPEN_PR_HEAD_JSON? | default "[]")
+        respond "head" ($env.STUB_OPEN_PR_HEAD_JSON? | default "[]")
       } else {
-        print ($env.STUB_OPEN_PR_TITLE_JSON? | default "[]")
+        respond "title" ($env.STUB_OPEN_PR_TITLE_JSON? | default "[]")
       }
     }
     "api" => {
@@ -79,12 +88,7 @@ def --wrapped main [...args] {
           exit $code
         }
       } else {
-        let code = ($env.STUB_MATCHING_REFS_EXIT? | default "0" | into int)
-        if $code != 0 {
-          print -e "stubbed gh api matching-refs failure"
-          exit $code
-        }
-        print ($env.STUB_MATCHING_REFS_JSON? | default "[]")
+        respond "refs" ($env.STUB_MATCHING_REFS_JSON? | default "[]")
       }
     }
     _ => {
@@ -95,8 +99,11 @@ def --wrapped main [...args] {
 }
 '
 
-  $brew_src | save --force $brew_stub
-  $gh_src | save --force $gh_stub
+  for path in [$brew_stub $gh_stub] {
+    if ($path | path type) != null { error make { msg: $"stub path already exists: ($path)" } }
+  }
+  $brew_src | save $brew_stub
+  $gh_src | save $gh_stub
   ^chmod +x $brew_stub $gh_stub
 }
 
@@ -117,7 +124,7 @@ def run-case [
     STUB_OPEN_PR_HEAD_JSON: "[]"
     STUB_OPEN_PR_TITLE_JSON: "[]"
     STUB_MATCHING_REFS_JSON: "[]"
-    STUB_MATCHING_REFS_EXIT: "0"
+    STUB_FAULT: '{"lookups":[]}'
     STUB_DELETE_REF_EXIT: "0"
     GITHUB_REPOSITORY: "Eugene3dotdev/homebrew-tap"
     GITHUB_EVENT_NAME: "repository_dispatch"
@@ -157,6 +164,118 @@ def assert-true [cond: bool, msg: string] {
 
 def call-summary [calls: list] {
   $calls | each { |c| $"($c.cmd) ($c.args | str join ' ')" }
+}
+
+def check-failed-read [name: string, fault: record] {
+  let first = $fault.lookups.0
+  let event = if $first == "livecheck" { "schedule" } else { "repository_dispatch" }
+  let result = (run-case $name {
+    GITHUB_EVENT_NAME: $event
+    DISPATCH_TAG: "v0.4.0"
+    DISPATCH_VERSION: "0.4.0"
+    STUB_MATCHING_REFS_JSON: '[{"ref":"refs/heads/bump-z3store-0.4.0"}]'
+    STUB_FAULT: ($fault | to json --raw)
+  })
+  let calls = (call-summary $result.calls)
+  assert-true ($result.exit_code != 0) $"($name) must fail closed, got: ($calls)"
+  assert-true (not ($calls | any { |c| $c =~ 'DELETE|bump-formula-pr' })) $"($name) attempted a write: ($calls)"
+  let expected = {livecheck: 1, info: 1, head: 2, title: 3, refs: 4}
+  assert-true (($calls | length) == ($expected | get $first)) $"($name) must stop at ($first): ($calls)"
+  if $fault.code != 0 {
+    assert-true ($result.stderr | str contains "failed with exit code 1") $"($name) must check status first: ($result.stderr)"
+  }
+  print $"PASS: ($name) stops before deleting or bumping"
+}
+
+def test-read-failures [] {
+  for lookups in [[head] [title] [head title]] {
+    check-failed-read $"stderr-($lookups | str join '-')" {lookups: $lookups, code: 1, stdout: ""}
+  }
+  check-failed-read "status-before-parse" {lookups: [head], code: 1, stdout: "["}
+  check-failed-read "strict-json" {lookups: [head], code: 0, stdout: "[] # comment"}
+
+  let invalid_fields = {
+    head: '[{"number":false}]'
+    title: '[{"number":42},{}]'
+    refs: '[{"ref":"refs/heads/bump-z3store-0.4.0"},{"ref":null}]'
+    info: '{"formulae":[{"versions":{"stable":"0.03.1"}}]}'
+    livecheck: '[{"version":{"latest":1}}]'
+  }
+  for lookup in ($invalid_fields | columns) {
+    # Omitting stdout preserves the successful payload, including the exact stale ref.
+    check-failed-read $"nonzero-valid-json-($lookup)" {lookups: [$lookup], code: 1}
+    let bad_payloads = {
+      empty: ""
+      malformed: "["
+      null_value: "null"
+      wrong_shape: (if $lookup == "info" { "[]" } else { "{}" })
+      bad_fields: ($invalid_fields | get $lookup)
+    }
+    for item in ($bad_payloads | transpose kind payload) {
+      check-failed-read $"($item.kind)-($lookup)" {lookups: [$lookup], code: 0, stdout: $item.payload}
+    }
+  }
+}
+
+def test-stable-tags [] {
+  # Exercise the formula's actual capture using regex syntax shared by Nu and Homebrew.
+  let pattern = (open --raw ($repo_root | path join "Formula" "z3store.rb")
+    | parse --regex '(?m)^\s*regex\(/(?<pattern>.+)/\)$'
+    | get 0.pattern)
+  let valid = ["v0.4.0" "v1.0.0" "v10.20.30"]
+  let invalid = [
+    "v1.0" "v1.0.0.1" "v0.04.0" "V0.4.0" "v0.4.0-rc.1"
+    "v01.0.0" "v1.0.00" "0.4.0" "v1.2.3+build"
+  ]
+  for tag in ($valid | append $invalid) {
+    let version = ($tag | str replace -r '^v' '')
+    let captured = ($tag | parse --regex $pattern)
+    if $tag in $valid {
+      assert-true (($captured | get -o 0.capture0) == $version) $"livecheck must capture ($version) from ($tag)"
+    } else {
+      assert-true ($captured | is-empty) $"livecheck must reject ($tag)"
+    }
+
+    # Homebrew returns a bare version. Test an unexpected prefix in that field too.
+    let latest = if $tag == "0.4.0" { "v0.4.0" } else { $version }
+    let inputs = [
+      { GITHUB_EVENT_NAME: "schedule", STUB_LIVECHECK_VERSION: $latest }
+      { GITHUB_EVENT_NAME: "repository_dispatch", DISPATCH_TAG: $tag, DISPATCH_VERSION: $version }
+      { GITHUB_EVENT_NAME: "workflow_dispatch", INPUT_TAG: $tag }
+    ]
+    for input in $inputs {
+      let name = $"($input.GITHUB_EVENT_NAME)-($tag)"
+      let result = (run-case $name $input)
+      let calls = (call-summary $result.calls)
+      if $tag in $valid {
+        assert-true ($result.exit_code == 0) $"($name) should succeed: ($result.stderr)"
+        let bump = $"brew bump-formula-pr --no-browse --no-fork --version ($version) eugene3dotdev/tap/z3store"
+        assert-true (($calls | last) == $bump) $"($name) wrong bump: ($calls)"
+      } else {
+        assert-true ($result.exit_code != 0) $"($name) should fail: ($calls)"
+        let expected = if $input.GITHUB_EVENT_NAME == "schedule" {
+          ["brew livecheck --formula --json eugene3dotdev/tap/z3store"]
+        } else { [] }
+        assert-true ($calls == $expected) $"($name) must stop at tag validation: ($calls)"
+      }
+    }
+    print $"PASS: livecheck, schedule, release dispatch and manual input agree for ($tag)"
+  }
+
+  for pair in [
+    { current: "0.9.9", latest: "0.10.0" }
+    { current: "1.0.9223372036854775808", latest: "1.0.9223372036854775809" }
+  ] {
+    let result = (run-case $"newer-($pair.latest)" {
+      GITHUB_EVENT_NAME: "schedule"
+      STUB_CURRENT_VERSION: $pair.current
+      STUB_LIVECHECK_VERSION: $pair.latest
+    })
+    let calls = (call-summary $result.calls)
+    assert-true ($result.exit_code == 0) $"version comparison failed: ($result.stderr)"
+    assert-true (($calls | last) | str contains $"--version ($pair.latest) ") $"expected a bump: ($calls)"
+    print $"PASS: ($pair.latest) is newer than ($pair.current)"
+  }
 }
 
 def run-all [] {
@@ -292,7 +411,7 @@ def run-all [] {
   let r11 = (run-case "matching-refs-error" {
     DISPATCH_TAG: "v0.4.0"
     DISPATCH_VERSION: "0.4.0"
-    STUB_MATCHING_REFS_EXIT: "1"
+    STUB_FAULT: '{"lookups":["refs"],"code":1,"stdout":""}'
   })
   assert-true ($r11.exit_code != 0) "matching-refs-error must fail closed"
   let s11 = (call-summary $r11.calls)
@@ -428,12 +547,15 @@ def run-all [] {
   assert-true ($r21.stderr | str contains "HOMEBREW_TAP_BUMP_TOKEN") $"missing token message must name secret, got: ($r21.stderr)"
   assert-true (($r21.calls | length) == 0) "missing-bump-token-all-empty must invoke no stubs"
   print "PASS: missing secret with empty step env vars fails closed with actionable message"
+
+  test-read-failures
+  test-stable-tags
 }
 
 try {
   run-all
   rm -rf $stub_root
-  print "ALL 21 TESTS PASSED"
+  print "ALL 70 TESTS PASSED"
 } catch { |err|
   if ($stub_root | path exists) {
     rm -rf $stub_root

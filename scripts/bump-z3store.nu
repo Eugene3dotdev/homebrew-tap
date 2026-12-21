@@ -2,13 +2,46 @@
 # Runs under Nu 0.108.0 (pinned in .github/workflows/bump.yml).
 
 const formula = "eugene3dotdev/tap/z3store"
+const stable_version = '\A(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\z'
+
+# Nu 0.108 can pass stdout down a pipeline even when the command failed.
+def checked-json [source: string] {
+  let result = $in
+  if $result.exit_code != 0 {
+    error make { msg: $"($source) failed with exit code ($result.exit_code)" }
+  }
+  try {
+    $result.stdout | from json --strict
+  } catch {
+    error make { msg: $"invalid JSON from ($source)" }
+  }
+}
+
+def gh-list [source: string, valid: closure] {
+  let rows = ($in | checked-json $source)
+  if ($rows | describe --detailed).type != "list" or not ($rows | all $valid) {
+    error make { msg: $"unexpected response from ($source)" }
+  }
+  $rows
+}
+
+def livecheck-tag [] {
+  let data = (^brew livecheck --formula --json $formula | complete | checked-json "brew livecheck")
+  match $data {
+    [{version: {latest: $v}}] if ($v | describe) == "string" => $"v($v)"
+    _ => { error make { msg: "unexpected response from brew livecheck" } }
+  }
+}
 
 def newer [a: string, b: string] {
-  let x = ($a | split row "." | each { into int })
-  let y = ($b | split row "." | each { into int })
-  for i in 0..2 {
-    if ($x | get $i) > ($y | get $i) { return true }
-    if ($x | get $i) < ($y | get $i) { return false }
+  # Canonical components have no padding. Compare digit counts first so
+  # distinct versions larger than Nu's integer range stay distinct.
+  for pair in ($a | split row "." | zip ($b | split row ".")) {
+    if $pair.0 == $pair.1 { continue }
+    let x = ($pair.0 | str length)
+    let y = ($pair.1 | str length)
+    if $x != $y { return ($x > $y) }
+    return ($pair.0 > $pair.1)
   }
   false
 }
@@ -49,44 +82,35 @@ with-env {
         }
       }
 
-      let parsed_dispatch = ($dispatch_tag | parse --regex '^v(?<v>\d+\.\d+\.\d+)$')
-      if ($parsed_dispatch | is-empty) {
-        error make { msg: $"refusing tag '($dispatch_tag)': expected vX.Y.Z" }
-      }
-      let expected_version = $parsed_dispatch.0.v
-      if $dispatch_version != $expected_version {
-        error make {
-          msg: $"payload version '($dispatch_version)' does not match tag '($dispatch_tag)'"
-        }
-      }
       $dispatch_tag
     }
     "workflow_dispatch" => {
       let input_tag = ($env.INPUT_TAG? | default "")
       if ($input_tag | is-empty) {
-        let lc = (^brew livecheck --formula --json $formula | from json | first)
-        $"v($lc.version.latest)"
+        livecheck-tag
       } else {
         $input_tag
       }
     }
-    "schedule" => {
-      let lc = (^brew livecheck --formula --json $formula | from json | first)
-      $"v($lc.version.latest)"
-    }
+    "schedule" => { livecheck-tag }
     _ => {
       error make { msg: $"unsupported GITHUB_EVENT_NAME '($event_name)'" }
     }
   }
 
-  # Stable tags only: rc tags must never reach the tap formula.
-  let parsed = ($tag | parse --regex '^v(?<v>\d+\.\d+\.\d+)$')
-  if ($parsed | is-empty) {
+  let version = ($tag | str substring 1..)
+  if not ($tag | str starts-with "v") or $version !~ $stable_version {
     error make { msg: $"refusing tag '($tag)': expected vX.Y.Z" }
   }
-  let version = $parsed.0.v
+  if $event_name == "repository_dispatch" and $env.DISPATCH_VERSION != $version {
+    error make { msg: $"payload version '($env.DISPATCH_VERSION)' does not match tag '($tag)'" }
+  }
 
-  let current = (^brew info --json=v2 $formula | from json | get formulae.0.versions.stable)
+  let info = (^brew info --json=v2 $formula | complete | checked-json "brew info")
+  let current = match $info {
+    {formulae: [{versions: {stable: $v}}]} if ($v | describe) == "string" and $v =~ $stable_version => $v
+    _ => { error make { msg: "unexpected response from brew info" } }
+  }
   if not (newer $version $current) {
     print $"z3store ($current) is current; ($tag) is not newer"
     exit 0
@@ -97,10 +121,12 @@ with-env {
   # any orphaned remote bump branch so a retry does not hit a non-fast-forward
   # push rejection.
   let branch = $"bump-z3store-($version)"
+  let is_pr = { |pr| ($pr.number? | describe) == "int" and $pr.number > 0 }
 
   let open_by_head = (
     ^gh pr list --repo $repo --state open --head $branch --json number
-    | from json
+    | complete
+    | gh-list "gh pr list by head" $is_pr
   )
   if ($open_by_head | is-not-empty) {
     print $"bump PR for ($version) already open on branch ($branch): #($open_by_head.0.number)"
@@ -109,7 +135,8 @@ with-env {
 
   let open_by_title = (
     ^gh pr list --repo $repo --state open --search $"z3store ($version) in:title" --json number
-    | from json
+    | complete
+    | gh-list "gh pr list by title" $is_pr
   )
   if ($open_by_title | is-not-empty) {
     print $"bump PR for ($version) already open: #($open_by_title.0.number)"
@@ -119,8 +146,11 @@ with-env {
   let exact_ref = $"refs/heads/($branch)"
   let existing_refs = (
     ^gh api $"repos/($repo)/git/matching-refs/heads/($branch)"
-    | from json
-    | where { |entry| ($entry.ref? | default "") == $exact_ref }
+    | complete
+    | gh-list "gh api matching-refs" { |entry|
+      ($entry.ref? | describe) == "string" and ($entry.ref | str starts-with $exact_ref)
+    }
+    | where ref == $exact_ref
   )
   if ($existing_refs | is-not-empty) {
     print $"removing orphaned bump branch ($branch) with no open PR"

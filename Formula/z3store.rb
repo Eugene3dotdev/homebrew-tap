@@ -10,7 +10,7 @@ class Z3store < Formula
 
   livecheck do
     url :stable
-    regex(/^v?(\d+(?:\.\d+)+)$/i)
+    regex(/\Av((?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2})\z/)
     strategy :git
   end
 
