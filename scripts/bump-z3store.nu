@@ -2,21 +2,36 @@
 # Runs under Nu 0.108.0 (pinned in .github/workflows/bump.yml).
 
 const upstream = "Eugene3dotdev/z3store"
+const tap = "Eugene3dotdev/homebrew-tap"
 const commit_pattern = '\A[0-9a-f]{40}\z'
 const formula = "eugene3dotdev/tap/z3store"
 const stable_version = '\A(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\z'
 
 # Nu 0.108 can pass stdout down a pipeline even when the command failed.
-def checked-json [source: string] {
+def checked [source: string] {
   let result = $in
   if $result.exit_code != 0 {
-    error make { msg: $"($source) failed with exit code ($result.exit_code)" }
+    let detail = if ($result.stderr | describe) == "string" { $result.stderr } else { "" }
+    error make { msg: $"($source) failed with exit code ($result.exit_code) ($detail)" }
   }
+  $result.stdout
+}
+
+def checked-json [source: string] {
+  let stdout = ($in | checked $source)
   try {
-    $result.stdout | from json --strict
+    $stdout | from json --strict
   } catch {
     error make { msg: $"invalid JSON from ($source)" }
   }
+}
+
+def public-get [url: string] {
+  ^curl -q --fail --silent --show-error --location --proto "=https" $url | complete
+}
+
+def upstream-json [path: string, source: string] {
+  public-get $"https://api.github.com/repos/($upstream)/($path)" | checked-json $source
 }
 
 def gh-list [source: string, valid: closure] {
@@ -48,20 +63,45 @@ def newer [a: string, b: string] {
   false
 }
 
+# GitHub can return either an inline bundle or a temporary link to a Snappy
+# blob. Use only its numeric ID to download JSON from the repository itself.
+def attestation-bundle [entry: record] {
+  if $entry.bundle? != null { return $entry.bundle }
+  let id = ($entry.bundle_url? | default "" | split row "?" | first
+    | parse --regex '/(?<id>[0-9]+)\.json\.sn\z' | get -o 0.id)
+  if $id == null { error make { msg: "missing attestation bundle or ID" } }
+  public-get $"https://github.com/($upstream)/attestations/($id)/download"
+    | checked-json "attestation bundle"
+}
+
 # A Release's target_commitish can be a branch name. Without the upstream
 # dispatch, repeat its proof that the published assets came from this commit.
 def verify-checksums [tag: string, commit: string] {
   let dir = (mktemp -d -t "z3store-release.XXXXXXXX")
   try {
-    let got = (^gh release download $tag --repo $upstream --pattern SHA256SUMS --dir $dir | complete)
-    if $got.exit_code != 0 {
-      error make { msg: $"cannot download SHA256SUMS for ($tag)" }
+    let sums = ($dir | path join "SHA256SUMS")
+    let bundles = ($dir | path join "bundles.jsonl")
+    public-get $"https://github.com/($upstream)/releases/download/($tag)/SHA256SUMS"
+      | checked $"SHA256SUMS for ($tag)" | save --raw $sums
+    let digest = (open --raw $sums | hash sha256)
+    let response = (upstream-json $"attestations/sha256:($digest)?predicate_type=provenance" "attestation lookup")
+    let entries = $response.attestations?
+    if ($entries | describe --detailed).type != "list" or ($entries | is-empty) {
+      error make { msg: $"no provenance attestations for ($tag)" }
     }
-    let proof = (^gh attestation verify ($dir | path join "SHA256SUMS")
-      --repo $upstream --signer-workflow $"($upstream)/.github/workflows/release.yml"
-      --source-ref $"refs/tags/($tag)" --source-digest $commit | complete)
-    if $proof.exit_code != 0 {
-      error make { msg: $"cannot verify published checksums for ($tag) at ($commit)" }
+    for entry in $entries {
+      let bundle = (attestation-bundle $entry)
+      if ($bundle | describe --detailed).type != "record" {
+        error make { msg: "invalid attestation bundle" }
+      }
+      $"($bundle | to json --raw)\n" | save --append $bundles
+    }
+    # Keep stored CLI credentials out of bundle verification as well.
+    with-env {GH_CONFIG_DIR: $dir} {
+      (^gh attestation verify $sums --bundle $bundles
+        --repo $upstream --signer-workflow $"($upstream)/.github/workflows/release.yml"
+        --source-ref $"refs/tags/($tag)" --source-digest $commit
+        | complete | checked $"checksum verification for ($tag) at ($commit)" | ignore)
     }
   } catch {|err|
     ^rm -rf -- $dir
@@ -71,8 +111,7 @@ def verify-checksums [tag: string, commit: string] {
 }
 
 def release-commit [tag: string, expected: string] {
-  let release = (^gh api $"repos/($upstream)/releases/tags/($tag)"
-    | complete | checked-json "GitHub Release")
+  let release = (upstream-json $"releases/tags/($tag)" "GitHub Release")
   match $release {
     {tag_name: $name, draft: false, prerelease: false, published_at: $date} if (
       $name == $tag and ($date | describe) == "string" and ($date | str trim | is-not-empty)
@@ -81,8 +120,7 @@ def release-commit [tag: string, expected: string] {
   }
 
   # The commits endpoint peels annotated tags, just as the publisher does.
-  let named = (^gh api $"repos/($upstream)/commits/refs/tags/($tag)"
-    | complete | checked-json "tag commit")
+  let named = (upstream-json $"commits/refs/tags/($tag)" "tag commit")
   let commit = ($named.sha? | default "")
   if ($commit | describe) != "string" or $commit !~ $commit_pattern {
     error make { msg: $"invalid commit for ($tag)" }
@@ -100,54 +138,47 @@ def release-commit [tag: string, expected: string] {
 def archive-sha256 [url: string, commit: string] {
   # Hash the same bytes whose Git archive header we inspected. A later tag
   # move must cause a checksum failure, never a new digest for different code.
-  let archive = (^curl -q --fail --silent --show-error --location --proto "=https" $url | complete)
-  if $archive.exit_code != 0 { error make { msg: $"cannot fetch ($url)" } }
-  let tar = ($archive.stdout | ^gzip -dc | complete)
-  if $tar.exit_code != 0 { error make { msg: $"invalid gzip archive from ($url)" } }
-  let source = ($tar.stdout | ^git get-tar-commit-id | complete)
-  if $source.exit_code != 0 or ($source.stdout | str trim) != $commit {
+  let archive = (public-get $url | checked $"fetch ($url)")
+  let tar = ($archive | ^gzip -dc | complete | checked "archive decompression")
+  let source = ($tar | ^git get-tar-commit-id | complete | checked "archive commit lookup")
+  if ($source | str trim) != $commit {
     error make { msg: $"source archive does not match published commit ($commit)" }
   }
-  $archive.stdout | hash sha256
+  $archive | hash sha256
 }
 
-def check-branch [repo: string, version: string, dry_run: bool] {
+def check-branch [version: string, dry_run: bool] {
   let branch = $"bump-z3store-($version)"
   let title = $"z3store ($version)"
-  let fields = "number,title,baseRefName,headRefName"
   let is_pr = { |pr|
     (($pr.number? | describe) == "int" and $pr.number > 0 and
       ($pr.title? | describe) == "string" and
-      ($pr.baseRefName? | describe) == "string" and
-      ($pr.headRefName? | describe) == "string")
+      ($pr.base?.ref? | describe) == "string" and
+      ($pr.head?.ref? | describe) == "string" and
+      ("repo" in $pr.head) and
+      ($pr.head.repo == null or ($pr.head.repo.full_name? | describe) == "string"))
   }
 
-  let open_by_head = (
-    ^gh pr list --repo $repo --state open --base main --head $branch --json $fields
+  let pages = (
+    ^gh api $"repos/($tap)/pulls?state=open&base=main&per_page=100" --paginate --slurp
     | complete
-    | gh-list "gh pr list by head" $is_pr
-    | where baseRefName == "main" and headRefName == $branch
+    | gh-list "open pull requests" {|page|
+      ($page | describe --detailed).type == "list" and ($page | all $is_pr)
+    }
   )
-  if ($open_by_head | is-not-empty) {
-    print $"bump PR already open on ($branch)"
-    exit 0
-  }
-
-  let open_by_title = (
-    ^gh pr list --repo $repo --state open --base main --search $"($title) in:title" --json $fields
-    | complete
-    | gh-list "gh pr list by title" $is_pr
-    | where baseRefName == "main" and title == $title
-  )
-  if ($open_by_title | is-not-empty) {
-    print $"PR already open for ($title)"
-    exit 0
+  if ($pages | is-empty) { error make { msg: "missing pull request page" } }
+  for pr in ($pages | flatten) {
+    if $pr.base.ref != "main" { continue }
+    if $pr.title == $title or ($pr.head.ref == $branch and $pr.head.repo?.full_name? == $tap) {
+      print $"PR already open for ($title)"
+      exit 0
+    }
   }
 
   # An exact name alone never establishes ownership, even after a closed PR.
   let exact_ref = $"refs/heads/($branch)"
   let existing_refs = (
-    ^gh api $"repos/($repo)/git/matching-refs/heads/($branch)"
+    ^gh api $"repos/($tap)/git/matching-refs/heads/($branch)"
     | complete
     | gh-list "gh api matching-refs" { |entry|
       ($entry.ref? | describe) == "string" and ($entry.ref | str starts-with $exact_ref)
@@ -162,24 +193,8 @@ def check-branch [repo: string, version: string, dry_run: bool] {
   }
 }
 
-def main [
-  --dry-run  # Verify the source and preview the bump without pushing or opening a PR.
-] {
-  let bump_token = ($env.HOMEBREW_TAP_BUMP_TOKEN? | default "" | str trim)
-  if ($bump_token | is-empty) {
-    error make {
-      msg: "missing secret HOMEBREW_TAP_BUMP_TOKEN: configure a fine-grained PAT or GitHub App token on Eugene3dotdev/homebrew-tap with Contents: write and Pull requests: write"
-    }
-  }
-
-  let repo = ($env.GITHUB_REPOSITORY? | default "" | str trim)
-  if ($repo | is-empty) {
-    error make { msg: "missing GITHUB_REPOSITORY environment variable" }
-  }
-
+def prepare-bump [tap_auth: record, dry_run: bool] {
   let event_name = ($env.GITHUB_EVENT_NAME? | default "")
-  $env.GH_TOKEN = $bump_token
-  $env.HOMEBREW_GITHUB_API_TOKEN = $bump_token
 
   let expected = match $event_name {
     "repository_dispatch" => ($env.DISPATCH_COMMIT? | default "")
@@ -225,12 +240,46 @@ def main [
   }
 
   let commit = (release-commit $tag $expected)
-  check-branch $repo $version $dry_run
+  with-env $tap_auth { check-branch $version $dry_run }
   if $event_name != "repository_dispatch" {
     verify-checksums $tag $commit
   }
   let url = $"https://github.com/($upstream)/archive/refs/tags/($tag).tar.gz"
-  let digest = (archive-sha256 $url $commit)
+  {url: $url, digest: (archive-sha256 $url $commit)}
+}
+
+def main [
+  --dry-run  # Verify the source and preview the bump without pushing or opening a PR.
+] {
+  let bump_token = ($env.HOMEBREW_TAP_BUMP_TOKEN? | default "" | str trim)
+  if ($bump_token | is-empty) {
+    error make {
+      msg: "missing secret HOMEBREW_TAP_BUMP_TOKEN: configure a fine-grained PAT or GitHub App token on Eugene3dotdev/homebrew-tap with Contents: write and Pull requests: write"
+    }
+  }
+  if $env.GITHUB_REPOSITORY? != $tap {
+    error make { msg: $"expected GITHUB_REPOSITORY to be ($tap)" }
+  }
+
+  # Even subprocesses that ignore the tap secret should never inherit it.
+  let secrets = [$bump_token $env.GH_TOKEN? $env.GITHUB_TOKEN? $env.HOMEBREW_GITHUB_API_TOKEN?]
+  hide-env -i HOMEBREW_TAP_BUMP_TOKEN GH_TOKEN GITHUB_TOKEN HOMEBREW_GITHUB_API_TOKEN GH_HOST
+  let tap_auth = {GH_TOKEN: $bump_token, HOMEBREW_GITHUB_API_TOKEN: $bump_token}
+  let source = try {
+    prepare-bump $tap_auth $dry_run
+  } catch {|err|
+    # Scrub before truncating so a cut through a credential cannot expose a prefix.
+    mut message = ($err.msg | ansi strip)
+    for secret in ($secrets | compact | where {|s| $s != "" }) {
+      $message = ($message | str replace --all $secret "[redacted]")
+    }
+    let safe = ($message
+      | str replace --all --regex '(?i)(authorization:\s*(?:bearer|basic|token)\s+)\S+' '$1[redacted]'
+      | str replace --all --regex '[\p{C}\s]+' " " | str trim | str substring 0..<512)
+    error make { msg: $safe }
+  }
   let flags = if $dry_run { ["--dry-run"] } else { [] }
-  ^brew bump-formula-pr --no-browse --no-fork ...$flags --url $url --sha256 $digest $formula
+  with-env $tap_auth {
+    ^brew bump-formula-pr --no-browse --no-fork ...$flags --url $source.url --sha256 $source.digest $formula
+  }
 }

@@ -37,28 +37,32 @@ def make-stubs [] {
   archive $other | save ($stub_root | path join "moved.gz")
 
   let preamble = '#!/usr/bin/env nu
+def record-call [cmd: string, args: list] {
+  let gh = ($env.GH_TOKEN? | default "")
+  let brew = ($env.HOMEBREW_GITHUB_API_TOKEN? | default "")
+  let record = {
+    cmd: $cmd
+    args: $args
+    tap_auth: ($gh == "stub-bump-token" and $brew == "stub-bump-token")
+    anonymous: ([$gh $brew $env.GITHUB_TOKEN? $env.HOMEBREW_TAP_BUMP_TOKEN?] | all {|t| $t | is-empty })
+  }
+  $"($record | to json --raw)\n" | save --append $env.STUB_LOG
+}
+
 def respond [lookup: string, payload: string] {
   let fault = ($env.STUB_FAULT | from json)
   if $lookup in $fault.lookups {
     let stdout = ($fault.stdout? | default $payload)
-    if $stdout != "" { print $stdout }
-    if $fault.code != 0 { print -e $"stubbed ($lookup) failure" }
+    if $stdout != "" { print -n $stdout }
+    if $fault.code != 0 { print -e ($fault.stderr? | default $"stubbed ($lookup) failure") }
     exit $fault.code
   }
-  print $payload
+  print -n $payload
 }
 '
   let brew_src = $preamble + '
 def --wrapped main [...args] {
-  let log = ($env.STUB_LOG? | default "")
-  if ($log | is-not-empty) {
-    let record = {
-      cmd: "brew"
-      args: $args
-      token: ($env.HOMEBREW_GITHUB_API_TOKEN? | default "")
-    }
-    $"($record | to json --raw)\n" | save --append $log
-  }
+  record-call "brew" $args
   let sub = ($args | get -o 0 | default "")
   match $sub {
     "livecheck" => {
@@ -82,66 +86,68 @@ def --wrapped main [...args] {
 
   let gh_src = $preamble + '
 def --wrapped main [...args] {
-  let log = ($env.STUB_LOG? | default "")
-  if ($log | is-not-empty) {
-    let record = {
-      cmd: "gh"
-      args: $args
-      token: ($env.GH_TOKEN? | default "")
-    }
-    $"($record | to json --raw)\n" | save --append $log
-  }
-  let sub = ($args | get -o 0 | default "")
-  match $sub {
-    "pr" => {
-      if ($args | any { |a| $a == "--head" }) {
-        respond "head" ($env.STUB_OPEN_PR_HEAD_JSON? | default "[]")
-      } else {
-        respond "title" ($env.STUB_OPEN_PR_TITLE_JSON? | default "[]")
-      }
-    }
+  record-call "gh" $args
+  match $args.0 {
     "api" => {
-      let path = $args.1
-      if $path =~ "^repos/Eugene3dotdev/z3store/releases/tags/" {
-        let release = {
-          tag_name: ($path | path basename)
-          target_commitish: "main"
-          draft: false
-          prerelease: false
-          published_at: "2026-12-01T00:00:00Z"
-        }
-        respond "release" ($release | to json --raw)
-      } else if $path =~ "^repos/Eugene3dotdev/z3store/commits/refs/tags/" {
-        respond "tag" ({sha: $env.STUB_TAG_COMMIT} | to json --raw)
-      } else if $path =~ "/git/matching-refs/heads/" {
+      if $args.1 == "repos/Eugene3dotdev/homebrew-tap/pulls?state=open&base=main&per_page=100" {
+        if "--paginate" not-in $args or "--slurp" not-in $args { exit 2 }
+        respond "pulls" $env.STUB_PAGES
+      } else if $args.1 =~ "^repos/Eugene3dotdev/homebrew-tap/git/matching-refs/heads/" {
         respond "refs" $env.STUB_MATCHING_REFS_JSON
       } else {
         print -e $"unexpected gh api call: ($args)"
         exit 2
       }
     }
-    "release" => {
-      "fixture" | save (($args | last) | path join "SHA256SUMS")
-      respond "download" "downloaded"
-    }
     "attestation" => {
-      if not ($args.2 | path exists) { exit 2 }
+      if $args.1 != "verify" or (open --raw $args.2) != "fixture\n" or $args.3 != "--bundle" { exit 2 }
+      if $env.GH_CONFIG_DIR? != ($args.2 | path dirname) { exit 2 }
+      let bundles = (open --raw $args.4 | lines | each {|line| $line | from json --strict })
+      if $bundles != [{proof: 1} {proof: 2}] { exit 2 }
       respond "proof" "verified"
     }
     _ => {
-      print -e $"unexpected gh subcommand: ($sub)"
+      print -e $"unexpected gh subcommand: ($args.0)"
       exit 2
     }
   }
 }
 '
 
-  let curl_src = '#!/usr/bin/env nu
+  let curl_src = $preamble + '
 def --wrapped main [...args] {
-  let record = {cmd: "curl", args: $args}
-  $"($record | to json --raw)\n" | save --append $env.STUB_LOG
-  open --raw $env.STUB_ARCHIVE | ^cat
-  exit ($env.STUB_CURL_EXIT | into int)
+  record-call "curl" $args
+  if ($args | drop) != ["-q" "--fail" "--silent" "--show-error" "--location" "--proto" "=https"] { exit 2 }
+  let url = ($args | last | into string)
+  let api = "https://api.github.com/repos/Eugene3dotdev/z3store"
+  let web = "https://github.com/Eugene3dotdev/z3store"
+  let digest = ("fixture\n" | hash sha256)
+  if ($url | str starts-with $"($api)/releases/tags/") {
+    let release = {
+      tag_name: ($url | path basename)
+      target_commitish: "main"
+      draft: false
+      prerelease: false
+      published_at: "2026-12-01T00:00:00Z"
+    }
+    respond "release" ($release | to json --raw)
+  } else if ($url | str starts-with $"($api)/commits/refs/tags/") {
+    respond "tag" ({sha: $env.STUB_TAG_COMMIT} | to json --raw)
+  } else if ($url | str starts-with $"($web)/releases/download/") and ($url | str ends-with "/SHA256SUMS") {
+    respond "download" "fixture\n"
+  } else if $url == $"($api)/attestations/sha256:($digest)?predicate_type=provenance" {
+    let entries = [{bundle: {proof: 1}} {bundle: null, bundle_url: "https://example.org/attestations/45.json.sn?sig=fixture"}]
+    respond "attestations" ({attestations: $entries} | to json --raw)
+  } else if $url == $"($web)/attestations/45/download" {
+    respond "bundle" ({proof: 2} | to json --raw)
+  } else if ($url | str starts-with $"($web)/archive/refs/tags/") {
+    if "archive" in ($env.STUB_FAULT | from json | get lookups) { respond "archive" "" }
+    open --raw $env.STUB_ARCHIVE | ^cat
+    exit ($env.STUB_CURL_EXIT | into int)
+  } else {
+    print -e "unexpected URL"
+    exit 2
+  }
 }
 '
 
@@ -170,8 +176,7 @@ def run-case [
     STUB_LOG: $log_file
     STUB_CURRENT_VERSION: "0.3.1"
     STUB_LIVECHECK_VERSION: "0.4.0"
-    STUB_OPEN_PR_HEAD_JSON: "[]"
-    STUB_OPEN_PR_TITLE_JSON: "[]"
+    STUB_PAGES: "[[]]"
     STUB_MATCHING_REFS_JSON: "[]"
     STUB_FAULT: '{"lookups":[]}'
     STUB_TAG_COMMIT: $commit
@@ -183,6 +188,7 @@ def run-case [
     HOMEBREW_TAP_BUMP_TOKEN: "stub-bump-token"
     HOMEBREW_GITHUB_API_TOKEN: "stale-setup-token"
     GH_TOKEN: "stale-gh-token"
+    GITHUB_TOKEN: "stale-actions-token"
     DISPATCH_TAG: ""
     DISPATCH_VERSION: ""
     DISPATCH_COMMIT: $commit
@@ -240,7 +246,7 @@ def check-failed-read [name: string, fault: record] {
   let calls = (call-summary $result.calls)
   assert-true ($result.exit_code != 0) $"($name) must fail closed, got: ($calls)"
   assert-true (not ($calls | any { |c| $c =~ 'DELETE|bump-formula-pr' })) $"($name) attempted a write: ($calls)"
-  let expected = {livecheck: 1, info: 1, release: 2, tag: 3, head: 4, title: 5, refs: 6}
+  let expected = {livecheck: 1, info: 1, release: 2, tag: 3, pulls: 4, refs: 5}
   assert-true (($calls | length) == ($expected | get $first)) $"($name) must stop at ($first): ($calls)"
   if $fault.code != 0 {
     assert-true ($result.stderr | str contains "failed with exit code 1") $"($name) must check status first: ($result.stderr)"
@@ -249,17 +255,21 @@ def check-failed-read [name: string, fault: record] {
 }
 
 def test-read-failures [] {
-  for lookups in [[head] [title] [head title]] {
-    check-failed-read $"stderr-($lookups | str join '-')" {lookups: $lookups, code: 1, stdout: ""}
+  check-failed-read "stderr-pulls" {lookups: [pulls], code: 1, stdout: ""}
+  check-failed-read "status-before-parse" {lookups: [pulls], code: 1, stdout: "["}
+  check-failed-read "strict-json" {lookups: [pulls], code: 0, stdout: "[[]] # comment"}
+  for item in [
+    {name: "no-pages", data: '[]'}
+    {name: "bad-page", data: '[[],{}]'}
+    {name: "missing-repo", data: '[[{"number":42,"title":"edit","base":{"ref":"main"},"head":{"ref":"branch"}}]]'}
+  ] {
+    check-failed-read $item.name {lookups: [pulls], code: 0, stdout: $item.data}
   }
-  check-failed-read "status-before-parse" {lookups: [head], code: 1, stdout: "["}
-  check-failed-read "strict-json" {lookups: [head], code: 0, stdout: "[] # comment"}
 
   let invalid_fields = {
     release: '{"tag_name":"v0.4.0","draft":false,"prerelease":false,"published_at":null}'
     tag: '{"sha":"abc"}'
-    head: '[{"number":false}]'
-    title: '[{"number":42},{}]'
+    pulls: '[[],[{"number":false}]]'
     refs: '[{"ref":"refs/heads/bump-z3store-0.4.0"},{"ref":null}]'
     info: '{"formulae":[{"versions":{"stable":"0.03.1"}}]}'
     livecheck: '[{"version":{"latest":1}}]'
@@ -347,6 +357,41 @@ def assert-stopped [result: record] {
   assert-true (not ($calls | any {|c| $c =~ 'DELETE|POST|PUT|PATCH|bump-formula-pr' })) $"($result.name) attempted a write: ($calls)"
 }
 
+def assert-token-scope [result: record] {
+  for call in $result.calls {
+    let tap_call = (($call.cmd == "gh" and $call.args.0 == "api") or
+      ($call.cmd == "brew" and $call.args.0 == "bump-formula-pr"))
+    let correct = if $tap_call { $call.tap_auth } else { $call.anonymous }
+    assert-true $correct $"wrong credential scope for ($call.cmd) ($call.args.0)"
+  }
+}
+
+def test-diagnostics [] {
+  for item in [
+    [lookup detail];
+    [pulls "HTTP 403"]
+    [release "HTTP 404"]
+    [download "HTTP 429"]
+    [proof "source digest mismatch"]
+    [archive "503 Service Unavailable"]
+  ] {
+    let padding = ("x" | fill --character "x" --width 700)
+    let diagnostic = $"  (ansi red)($item.detail)(ansi reset)\n stub-bump-token stale-gh-token stale-setup-token stale-actions-token\rAuthorization: Bearer sample-value ($padding) END-MARKER"
+    let fault = {lookups: [$item.lookup], code: 1, stderr: $diagnostic}
+    let result = (run-case $"diagnostic-($item.lookup)" {
+      GITHUB_EVENT_NAME: "schedule"
+      STUB_FAULT: ($fault | to json --raw)
+    })
+    assert-stopped $result
+    # Nu can wrap the message onto multiple diagnostic lines.
+    let message = ($result.stderr | ansi strip | str replace --all --regex '\s+\|\s+' " ")
+    assert-true ($message | str contains $item.detail) $"missing ($item.detail) for ($item.lookup)"
+    assert-true ($message !~ 'stub-bump-token|stale-|sample-value|END-MARKER') "sensitive or unbounded diagnostic"
+    assert-true ($message | str contains "[redacted]") "missing redaction"
+    print $"PASS: ($item.lookup) surfaces bounded, sanitized stderr"
+  }
+}
+
 def test-publication [] {
   let dispatch = {DISPATCH_TAG: "v0.4.0", DISPATCH_VERSION: "0.4.0"}
   let manual = {GITHUB_EVENT_NAME: "workflow_dispatch", INPUT_TAG: "v0.4.0"}
@@ -367,12 +412,20 @@ def test-publication [] {
     print $"PASS: ($item.name) rejected without writes"
   }
 
-  for failure in [release download proof] {
+  for failure in [release download attestations bundle proof] {
     let fault = {lookups: [$failure], code: 1}
     let name = if $failure == "release" { "unpublished-stable-tag" } else { $"failed-($failure)" }
     let result = (run-case $name ($schedule | merge {STUB_FAULT: ($fault | to json --raw)}))
     assert-stopped $result
     print $"PASS: ($name) stops scheduled bump"
+  }
+
+  for payload in ['{}' '{"attestations":[]}' '{"attestations":[{"bundle_url":"https://example.org/bad"}]}' '{"attestations":[{"bundle":[]}]}' ] {
+    let fault = {lookups: [attestations], code: 0, stdout: $payload}
+    let result = (run-case "invalid-attestations" ($schedule | merge {STUB_FAULT: ($fault | to json --raw)}))
+    assert-stopped $result
+    assert-true (($result.calls | last | get cmd) == "curl") "invalid bundle should stop before verification"
+    print "PASS: missing or invalid attestation data stops scheduled bump"
   }
 
   let published = {tag_name: "v0.4.0", published_at: "2026-12-01T00:00:00Z", draft: false, prerelease: false}
@@ -387,13 +440,15 @@ def test-publication [] {
   let result = (run-case "published-stable-tag" $schedule)
   let calls = (call-summary $result.calls)
   assert-true ($result.exit_code == 0) $"published release should bump: ($result.stderr)"
-  assert-true ("gh api repos/Eugene3dotdev/z3store/releases/tags/v0.4.0" in $calls) "must check Release publication"
-  assert-true ("gh api repos/Eugene3dotdev/z3store/commits/refs/tags/v0.4.0" in $calls) "must peel the release tag"
+  assert-token-scope $result
+  let downloads = ($result.calls | where cmd == "curl" | each {|c| $c.args | last})
+  assert-true ("https://api.github.com/repos/Eugene3dotdev/z3store/releases/tags/v0.4.0" in $downloads) "must check Release publication"
+  assert-true ("https://api.github.com/repos/Eugene3dotdev/z3store/commits/refs/tags/v0.4.0" in $downloads) "must peel the release tag"
   let proof = ($calls | where {|c| $c | str starts-with "gh attestation verify "} | first)
   assert-true ($proof | str ends-with $"--signer-workflow Eugene3dotdev/z3store/.github/workflows/release.yml --source-ref refs/tags/v0.4.0 --source-digest ($commit)") "attestation must bind signer, tag and commit"
   assert-true (($calls | last) == (expected-bump "0.4.0")) "published bump must use verified digest"
-  let downloads = ($result.calls | where cmd == "curl" | each {|c| $c.args | last})
-  assert-true ($downloads == ["https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v0.4.0.tar.gz"]) "must fetch the formula archive exactly once"
+  let archives = ($downloads | where {|url| $url | str contains "/archive/" })
+  assert-true ($archives == ["https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v0.4.0.tar.gz"]) "must fetch the formula archive exactly once"
   assert-true (glob ($stub_root | path join "z3store-release.*") | is-empty) "release proof left scratch directories"
   print "PASS: published-stable-tag bumps only after verification"
 }
@@ -430,17 +485,29 @@ def test-retries [] {
     print $"PASS: argument ($arg) rejected before work"
   }
 
-  let hit = {number: 111, title: "z3store 0.4.0", headRefName: "notes", baseRefName: "main"}
-  for change in [{title: "z3store 0.4.0 compatibility notes"} {baseRefName: "dev"}] {
-    let name = if ($change.title? != null) { "misleading-title" } else { "wrong-base" }
-    let input = ($dispatch | merge {STUB_OPEN_PR_TITLE_JSON: ([($hit | merge $change)] | to json --raw)})
-    let result = (run-case $name $input)
+  let other = {number: 1, title: "z3store 0.4.0 compatibility notes", base: {ref: "main"}, head: {ref: "notes", repo: {full_name: "fork/tap"}}}
+  let exact = ($other | update title "z3store 0.4.0")
+  let fork = ($other | update head.ref "bump-z3store-0.4.0")
+  for item in [
+    {name: "misleading-title", pr: $other}
+    {name: "wrong-base", pr: ($exact | update base.ref "dev")}
+    {name: "fork-head", pr: $fork}
+  ] {
+    let input = ($dispatch | merge {STUB_PAGES: ([[$item.pr]] | to json --raw)})
+    let result = (run-case $item.name $input)
     let calls = (call-summary $result.calls)
-    assert-true ($result.exit_code == 0) $"($name) should bump: ($result.stderr)"
-    let search = ($calls | where {|c| $c | str contains "--search"} | first)
-    assert-true ($search | str contains "--json number,title,baseRefName,headRefName") "must fetch PR details"
-    assert-true (($calls | last) == (expected-bump "0.4.0")) $"($name) suppressed a valid bump"
-    print $"PASS: ($name) does not suppress a valid bump"
+    assert-true ($result.exit_code == 0) $"($item.name) should bump: ($result.stderr)"
+    assert-true (($calls | last) == (expected-bump "0.4.0")) $"($item.name) suppressed a valid bump"
+    print $"PASS: ($item.name) does not suppress a valid bump"
+  }
+
+  for count in [30 100] {
+    let first_page = (1..$count | each {|n| $other | update number $n })
+    let pages = [$first_page [($exact | update number ($count + 1))]]
+    let result = (run-case $"later-title-($count)" ($dispatch | merge {STUB_PAGES: ($pages | to json --raw)}))
+    assert-true ($result.exit_code == 0 and ($result.stdout | str contains "PR already open")) "later exact title should skip"
+    assert-true (($result.calls | last | get args.0) == "api" and ($result.calls | length) == 4) "must stop at paginated PR lookup"
+    print $"PASS: exact title after ($count) results skips the bump"
   }
 
   let failure = (run-case "bump-failure" ($dispatch | merge {STUB_FAULT: '{"lookups":["bump"],"code":37}'}))
@@ -490,8 +557,14 @@ def run-all [] {
   let s4 = (call-summary $r4.calls)
   assert-true (not ($s4 | any { |c| $c | str contains "livecheck" })) $"dispatch must not call livecheck: ($s4)"
   assert-true (($s4 | last) == (expected-bump "0.4.0")) $"expected bump call last, got: ($s4)"
-  assert-true ($r4.calls | where cmd != "curl" | all { |c| $c.token == "stub-bump-token" }) $"all calls must use HOMEBREW_TAP_BUMP_TOKEN, got: ($r4.calls)"
+  assert-token-scope $r4
   print "PASS: repository_dispatch with matching tag and version bumps using dedicated token"
+
+  let wrong_repo = (run-case "unexpected-repository" {
+    DISPATCH_TAG: "v0.4.0", DISPATCH_VERSION: "0.4.0", GITHUB_REPOSITORY: "Eugene3dotdev/z3store"
+  })
+  assert-true ($wrong_repo.exit_code != 0 and ($wrong_repo.calls | is-empty)) "tap token cannot follow another repository"
+  print "PASS: unexpected repository rejected before any calls"
 
   # 5. repository_dispatch: both mismatched -> fail closed, no brew/gh
   let r5 = (run-case "dispatch-both-mismatched" {
@@ -552,7 +625,7 @@ def run-all [] {
   let r10 = (run-case "open-pr-by-head" {
     DISPATCH_TAG: "v0.4.0"
     DISPATCH_VERSION: "0.4.0"
-    STUB_OPEN_PR_HEAD_JSON: '[{"number":42,"title":"Edited title","baseRefName":"main","headRefName":"bump-z3store-0.4.0"}]'
+    STUB_PAGES: '[[{"number":42,"title":"Edited title","base":{"ref":"main"},"head":{"ref":"bump-z3store-0.4.0","repo":{"full_name":"Eugene3dotdev/homebrew-tap"}}}]]'
     STUB_MATCHING_REFS_JSON: '[{"ref":"refs/heads/bump-z3store-0.4.0"}]'
   })
   assert-true ($r10.exit_code == 0) $"open-pr-by-head must exit 0, stderr: ($r10.stderr)"
@@ -565,7 +638,7 @@ def run-all [] {
   let r11t = (run-case "open-pr-by-title" {
     DISPATCH_TAG: "v0.4.0"
     DISPATCH_VERSION: "0.4.0"
-    STUB_OPEN_PR_TITLE_JSON: '[{"number":43,"title":"z3store 0.4.0","baseRefName":"main","headRefName":"release"}]'
+    STUB_PAGES: '[[{"number":43,"title":"z3store 0.4.0","base":{"ref":"main"},"head":{"ref":"release","repo":null}}]]'
     STUB_MATCHING_REFS_JSON: '[{"ref":"refs/heads/bump-z3store-0.4.0"}]'
   })
   assert-true ($r11t.exit_code == 0) $"open-pr-by-title must exit 0, stderr: ($r11t.stderr)"
@@ -614,6 +687,7 @@ def run-all [] {
   })
   assert-true ($r12.exit_code == 0) $"workflow-dispatch-blank must succeed, stderr: ($r12.stderr)"
   let s12 = (call-summary $r12.calls)
+  assert-token-scope $r12
   assert-true ($s12 | any { |c| $c | str contains "brew livecheck" }) $"workflow_dispatch blank must call livecheck: ($s12)"
   assert-true (($s12 | last) | str starts-with "brew bump-formula-pr") $"workflow_dispatch blank must bump: ($s12)"
   print "PASS: workflow_dispatch with blank tag falls back to livecheck"
@@ -677,8 +751,8 @@ def run-all [] {
       if $step_name == "Bump formula" {
         let step_env = ($step.env? | default {})
         assert-true (($step_env.HOMEBREW_TAP_BUMP_TOKEN? | default "") == $secret_expr) "Bump formula step env must set HOMEBREW_TAP_BUMP_TOKEN from secret"
-        assert-true (($step_env.HOMEBREW_GITHUB_API_TOKEN? | default "") == $secret_expr) "Bump formula step env must set HOMEBREW_GITHUB_API_TOKEN from secret"
-        assert-true (($step_env.GH_TOKEN? | default "") == $secret_expr) "Bump formula step env must set GH_TOKEN from secret"
+        assert-true ($step_env.GH_TOKEN? == null and $step_env.HOMEBREW_GITHUB_API_TOKEN? == null) "write credentials must be scoped inside the script"
+        assert-true (not ($step_env | reject HOMEBREW_TAP_BUMP_TOKEN | to json --raw | str contains $secret_name)) "secret must be passed only once"
         let step_without_env_json = ($step | reject -o env | to json --raw)
         assert-true (not ($step_without_env_json | str contains $secret_name)) $"Bump formula step may reference ($secret_name) only in env: ($step_without_env_json)"
       } else {
@@ -719,6 +793,7 @@ def run-all [] {
   print "PASS: missing secret with empty step env vars fails closed with actionable message"
 
   test-publication
+  test-diagnostics
   test-retries
   test-read-failures
   test-stable-tags
@@ -727,7 +802,7 @@ def run-all [] {
 try {
   run-all
   ^rm -rf -- $stub_root
-  print "ALL 106 TESTS PASSED"
+  print "ALL TESTS PASSED"
 } catch { |err|
   if ($stub_root | path exists) {
     ^rm -rf -- $stub_root
