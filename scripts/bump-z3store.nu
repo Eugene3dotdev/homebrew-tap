@@ -69,9 +69,11 @@ def tap-pr [stdout: string] {
     + '(?:\?' + $component + ')?(?:#' + $component + ')?'
     + r#'(?<right>[)>"'`\]]?)[.,;:!]*\z'#)
 
-  # Preserve tabs and carriage returns that ansi strip would delete.
-  let number = ($stdout | str replace -ar '\s+' ' ' | ansi strip | split row ' '
-    | each {|token| $token | str replace -r '^\[[^\[\]]+\]\(' '(' }
+  # Collapse complete Markdown links to (URL) before splitting labels on
+  # spaces. Keep surrounding text attached for the whole-token check.
+  let markdown = '(\A| )\[[^\[\]]+\]\((?:<([^<>() ]+)>|([^<>() ]+))\)'
+  let number = ($stdout | str replace -ar '\s+' ' ' | ansi strip
+    | str replace -ar $markdown '${1}(${2}${3})' | split row ' '
     | parse --regex $pattern
     | where {|m| ($m.left + $m.right) in ['' '()' '<>' '""' "''" '``' '[]'] }
     | get -o 0.number)
@@ -199,6 +201,15 @@ def verify-checksums [tag: string, commit: string] {
   ^rm -rf -- $dir
 }
 
+def published-at [date: any] {
+  if ($date | describe) != "string" or $date !~ '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9](?:\.[0-9]+)?(?:Z|\+00:00)\z' {
+    return false
+  }
+  # Older Nu can substitute today's date for an impossible calendar day.
+  let parsed = try { $date | into datetime --format "%+" | format date "%Y-%m-%dT%H:%M:%S" } catch { return false }
+  $parsed == ($date | str substring 0..<19)
+}
+
 def published-release [tag: string, discovery: bool] {
   # Git tags can precede publication. Read curl's final HTTP status separately
   # from the body, and check transport success before interpreting either.
@@ -220,7 +231,7 @@ def published-release [tag: string, discovery: bool] {
     {tag_name: $name, draft: $draft, prerelease: $pre, published_at: $date} if (
       $name == $tag and ($draft | describe) == "bool" and ($pre | describe) == "bool"
     ) => {
-      let published = (($date | describe) == "string" and ($date | str trim | is-not-empty))
+      let published = (published-at $date)
       if not $draft and not $pre and $published { return $release }
       if $discovery and ($draft or $pre) and ($published or ($draft and $date == null)) { return null }
     }
@@ -239,7 +250,7 @@ def release-commit [tag: string, expected: string, release: record] {
     error make { msg: $"($tag) names ($commit), expected published commit ($expected)" }
   }
   let target = ($release.target_commitish? | default "")
-  if $target =~ $commit_pattern and $target != $commit {
+  if $target =~ ('(?i)' + $commit_pattern) and ($target | decode hex) != ($commit | decode hex) {
     error make { msg: $"Release target ($target) differs from ($tag) at ($commit)" }
   }
   $commit
@@ -344,17 +355,21 @@ def prepare-bump [tap_auth: record, dry_run: bool] {
     {formulae: [{versions: {stable: $v}}]} if ($v | describe) == "string" and $v =~ $stable_version => $v
     _ => { error make { msg: "unexpected response from brew info" } }
   }
-  if not (newer $version $current) {
+  # Explicit tags assert publication even when a retry cannot advance the tap.
+  let upgrade = (newer $version $current)
+  let commit = if $upgrade or not $discovery {
+    let release = (published-release $tag $discovery)
+    if $release == null {
+      print ({formula: $formula, tag: $tag, status: "release-pending", retry: "next-run"} | to json --raw)
+      exit 0
+    }
+    release-commit $tag $expected $release
+  }
+  if not $upgrade {
     print $"z3store ($current) is current; ($tag) is not newer"
     exit 0
   }
 
-  let release = (published-release $tag $discovery)
-  if $release == null {
-    print ({formula: $formula, tag: $tag, status: "release-pending", retry: "next-run"} | to json --raw)
-    exit 0
-  }
-  let commit = (release-commit $tag $expected $release)
   with-env $tap_auth { check-branch $version $dry_run }
   if $event_name != "repository_dispatch" {
     verify-checksums $tag $commit

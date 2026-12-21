@@ -11,7 +11,7 @@ class Gitstore < Formula
 
   deprecate! date: "2026-07-05", because: "renamed to z3store (CLI: zt); brew install eugene3dotdev/tap/z3store"
 
-  depends_on "zig" => :build
+  depends_on "zig@0.16" => :build
 
   conflicts_with "z3store", because: "both install store managers for the same data layout"
 

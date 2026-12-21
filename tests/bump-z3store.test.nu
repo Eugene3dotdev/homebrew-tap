@@ -499,6 +499,7 @@ def test-github-output [] {
     $"x($pr)"
   ] | str join " "
   let later = "https://github.com/Eugene3dotdev/homebrew-tap/pull/101"
+  let mixed = ($pr | str replace "github.com/Eugene3dotdev/homebrew-tap" "GitHub.COM/eugene3dotdev/Homebrew-Tap")
   for item in [
     [name text];
     [invalid-links $invalid]
@@ -517,6 +518,11 @@ def test-github-output [] {
     [broken-markdown ("[PR](" + $pr)]
     [markdown-junk ("[PR](" + $pr + ")tail")]
     [markdown-zero ("[PR](" + ($pr | str replace "99" "0") + ")")]
+    [markdown-embedded ("https://other.invalid/?return=[View pull request](<" + $pr + ">)")]
+    [markdown-unbalanced ("[View pull request](<" + $pr + ")")]
+    [markdown-suffix ("[View pull request](<" + $pr + ">)tail")]
+    [markdown-wrong-page ("[View pull request](<" + $mixed + "/files-extra>)")]
+    [markdown-nested-url ("[View pull request](<https://other.invalid/?return=" + $pr + ">)")]
   ] {
     check-pr-link $item.name $item.text $verified
     check-pr-link $"($item.name)-then-valid" $"($item.text)\n($later)" ($verified | insert pr $later)
@@ -527,6 +533,9 @@ def test-github-output [] {
     [name text];
     [bare $pr]
     [markdown ("[PR](" + $pr + ")")]
+    [markdown-label ("Created [View pull request](" + $pr + ")")]
+    [markdown-angle ("[PR](<" + $pr + ">)")]
+    [markdown-combined ("See [View pull request](<" + $mixed + "/files?diff=split#diff-42>).")]
     [host ($pr | str replace "github.com" "GitHub.COM")]
     [owner ($pr | str replace "Eugene3dotdev" "eugene3dotdev")]
     [markdown-mixed ("[PR](" + ($pr | str replace "github.com/Eugene" "GitHub.com/eugene") + "/files#diff-42).")]
@@ -646,6 +655,53 @@ def test-output-limit [] {
   print "PASS: diagnostics preserve complete graphemes through position 512 and strip unsafe controls"
 }
 
+def test-non-upgrades [] {
+  let published = {tag_name: "v0.3.1", published_at: "2026-12-01T00:00:00Z", draft: false, prerelease: false}
+  let api = "https://api.github.com/repos/Eugene3dotdev/z3store"
+  for current in ["0.3.1" "0.5.0"] {
+    for event in ["schedule" "workflow_dispatch"] {
+      let result = (run-case $"discovery-($event)-($current)" {
+        GITHUB_EVENT_NAME: $event, STUB_LIVECHECK_VERSION: "0.3.1", STUB_CURRENT_VERSION: $current
+      })
+      let commands = ($result.calls | each {|call| $call.args.0 })
+      assert-true ($result.exit_code == 0 and $commands == [livecheck info]) "discovery must stop before publication"
+    }
+
+    for event in [
+      {GITHUB_EVENT_NAME: "workflow_dispatch", INPUT_TAG: "v0.3.1"}
+      {GITHUB_EVENT_NAME: "repository_dispatch", DISPATCH_TAG: "v0.3.1", DISPATCH_VERSION: "0.3.1"}
+    ] {
+      for item in [
+        [name status body];
+        [missing 404 {message: "Not Found", status: "404"}]
+        [draft 200 ($published | merge {draft: true, published_at: null})]
+        [prerelease 200 ($published | merge {prerelease: true})]
+        [wrong-commit 200 $published]
+        [published 200 $published]
+      ] {
+        let name = $"($event.GITHUB_EVENT_NAME)-($current)-($item.name)"
+        let fault = {lookups: [release], code: 0, status: $item.status, stdout: ($item.body | to json -r)}
+        let result = (run-case $name ($event | merge {
+          STUB_CURRENT_VERSION: $current
+          STUB_TAG_COMMIT: (if $item.name == "wrong-commit" { $other } else { $commit })
+          STUB_FAULT: ($fault | to json -r)
+        }) --workflow)
+        assert-token-scope $result
+        let calls = ($result.calls | each {|call| $call.args | last })
+        let reads = ["eugene3dotdev/tap/z3store" $"($api)/releases/tags/v0.3.1"]
+        let expected = if $item.name in [published wrong-commit] { $reads | append $"($api)/commits/refs/tags/v0.3.1" } else { $reads }
+        assert-true ($calls == $expected and ($result.calls | all {|c| $c.anonymous })) $"($name) unexpected calls: ($calls)"
+        if $item.name == "published" {
+          assert-true ($result.exit_code == 0 and $result.stderr == "" and $result.stdout =~ "is not newer") $"($name) must be a clean no-op"
+        } else {
+          assert-stopped $result
+        }
+      }
+    }
+    print $"PASS: v0.3.1 with ($current) installed skips discovery reads and validates explicit retries"
+  }
+}
+
 def test-publication [] {
   let dispatch = {DISPATCH_TAG: "v0.4.0", DISPATCH_VERSION: "0.4.0"}
   let manual = {GITHUB_EVENT_NAME: "workflow_dispatch", INPUT_TAG: "v0.4.0"}
@@ -683,6 +739,29 @@ def test-publication [] {
   }
 
   let published = {tag_name: "v0.4.0", published_at: "2026-12-01T00:00:00Z", draft: false, prerelease: false}
+  for item in [
+    [name change valid];
+    [bad-time {published_at: "not-a-timestamp"} false]
+    [bad-day {published_at: "2026-02-29T12:00:00Z"} false]
+    [non-utc {published_at: "2026-01-02T03:04:05+01:00"} false]
+    [upper-mismatch {target_commitish: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"} false]
+    [upper-match {target_commitish: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"} true]
+    [branch {target_commitish: "release/0.4", published_at: "2024-02-29T01:02:03.123+00:00"} true]
+  ] {
+    let fault = {lookups: [release], code: 0, stdout: ($published | merge $item.change | to json -r)}
+    for event in [$schedule ($manual | update INPUT_TAG "") $manual $dispatch] {
+      let result = (run-case $item.name ($event | merge {STUB_FAULT: ($fault | to json -r)}) --workflow)
+      assert-token-scope $result
+      if $item.valid {
+        assert-true ($result.exit_code == 0 and (call-summary $result.calls | last) == (expected-bump "0.4.0")) $"($item.name) should bump: ($result.stderr)"
+      } else {
+        assert-stopped $result
+        let endpoint = if $item.name == "upper-mismatch" { "commits/refs/tags" } else { "releases/tags" }
+        assert-true (($result.calls | last | get args | last) | str ends-with $"/($endpoint)/v0.4.0") $"($item.name) stopped at wrong read"
+      }
+    }
+    print $"PASS: all release paths validate ($item.name)"
+  }
   let missing = '{"message":"Not Found","status":"404"}'
   for item in [
     [name status body];
@@ -825,6 +904,7 @@ def test-formulae [] {
   print "PASS: tap and core draft agree on source, Zig and license status"
 
   let legacy = (open --raw ($repo_root | path join "Formula/gitstore.rb"))
+  assert-true ($legacy =~ '(?m)^\s*depends_on "zig@0\.16" => :build$') "missing Zig pin in Formula/gitstore.rb"
   assert-true ($legacy !~ '(?i)eugot' and $legacy =~ 'brew install eugene3dotdev/tap/z3store') "stale gitstore rename"
   assert-true ($legacy =~ '(?m)^\s*homepage "https://github\.com/Eugene3dotdev/z3store"$') "wrong gitstore homepage"
   print "PASS: gitstore points to the renamed tap"
@@ -1113,6 +1193,7 @@ def run-all [] {
   assert-true (($r21.calls | length) == 0) "missing-bump-token-all-empty must invoke no stubs"
   print "PASS: missing secret with empty step env vars fails closed with actionable message"
 
+  test-non-upgrades
   test-publication
   test-diagnostics
   test-command-output
