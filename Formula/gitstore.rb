@@ -5,9 +5,7 @@ class Gitstore < Formula
   url "https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v0.2.2.tar.gz"
   version "0.2.2"
   sha256 "c33fc5a6ea001b2d2027aa5d5457702724b6e3164871d375d08f2e697509ba27"
-  license "MIT"
-
-  head "https://github.com/Eugene3dotdev/z3store.git", branch: "main"
+  # TEO-809: Declare an SPDX `license` once upstream publishes a grant for v0.2.2.
 
   deprecate! date: "2026-07-05", because: "renamed to z3store (CLI: zt); brew install eugene3dotdev/tap/z3store"
 

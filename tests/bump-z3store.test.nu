@@ -40,10 +40,15 @@ def make-stubs [] {
 def record-call [cmd: string, args: list] {
   let gh = ($env.GH_TOKEN? | default "")
   let brew = ($env.HOMEBREW_GITHUB_API_TOKEN? | default "")
+  let config = ($env.GH_CONFIG_DIR? | default "")
   let record = {
     cmd: $cmd
     args: $args
     default_host: ($env.GH_HOST? == null)
+    enterprise_absent: ($env.GH_ENTERPRISE_TOKEN? == null and $env.GITHUB_ENTERPRISE_TOKEN? == null)
+    config: $config
+    isolated: ($cmd == "gh" and ($config | path dirname) == $env.TMPDIR and
+      ($config | path type) == "dir" and (ls -a $config | is-empty))
     read_token_absent: ($env.Z3STORE_READ_TOKEN? == null)
     tap_auth: ($gh == "stub-bump-token" and $brew == "stub-bump-token")
     anonymous: ([$gh $brew $env.GITHUB_TOKEN? $env.HOMEBREW_TAP_BUMP_TOKEN?] | all {|t| $t | is-empty })
@@ -110,7 +115,6 @@ def --wrapped main [...args] {
     }
     "attestation" => {
       if $args.1 != "verify" or (open --raw $args.2) != "fixture\n" or $args.3 != "--bundle" { exit 2 }
-      if $env.GH_CONFIG_DIR? != ($args.2 | path dirname) { exit 2 }
       let bundles = (open --raw $args.4 | lines | each {|line| $line | from json --strict })
       if $bundles != [{proof: 1} {proof: 2}] { exit 2 }
       respond "proof" "verified"
@@ -150,6 +154,8 @@ def --wrapped main [...args] {
   } else if $url == $"($api)/attestations/sha256:($digest)?predicate_type=provenance" {
     let entries = [{bundle: {proof: 1}} {bundle: null, bundle_url: "https://example.org/attestations/45.json.sn?sig=fixture"}]
     respond "attestations" ({attestations: $entries} | to json --raw)
+  } else if ($url | str starts-with $"($api)/attestations/sha256:") {
+    respond "attestations" ({attestations: []} | to json --raw)
   } else if $url == $"($web)/attestations/45/download" {
     respond "bundle" ({proof: 2} | to json --raw)
   } else if ($url | str starts-with $"($web)/archive/refs/tags/") {
@@ -201,6 +207,10 @@ def run-case [
     HOMEBREW_GITHUB_API_TOKEN: "stale-setup-token"
     GH_TOKEN: "stale-gh-token"
     GITHUB_TOKEN: "stale-actions-token"
+    GH_HOST: "enterprise.example.test"
+    GH_CONFIG_DIR: $stub_root
+    GH_ENTERPRISE_TOKEN: "enterprise-cli-fixture"
+    GITHUB_ENTERPRISE_TOKEN: "alternate-enterprise-fixture"
     Z3STORE_READ_TOKEN: "caller-read-only"
     DISPATCH_TAG: ""
     DISPATCH_VERSION: ""
@@ -227,9 +237,18 @@ def run-case [
     []
   }
 
-  # Neither variable may reach child processes, even on failures.
+  # Check every invocation, including errors and early exits for open PRs.
   for call in $calls {
     if not $call.default_host { error make { msg: $"($name) passed GH_HOST to ($call.cmd)" } }
+    if not $call.enterprise_absent { error make { msg: $"($name) passed enterprise credentials to ($call.cmd)" } }
+    if $call.cmd == "gh" {
+      if not $call.isolated or ($call.config | path exists) {
+        error make { msg: $"($name) must use an empty disposable gh config directory" }
+      }
+      if $call.args.0 == "api" and ($call.args | skip 2 | first 2) != ["--hostname" "github.com"] {
+        error make { msg: $"($name) must target github.com for ($call.args.1)" }
+      }
+    }
     if not $call.read_token_absent {
       error make { msg: $"($name) passed Z3STORE_READ_TOKEN to ($call.cmd) ($call.args.0)" }
     }
@@ -388,6 +407,13 @@ def assert-token-scope [result: record] {
 }
 
 def test-diagnostics [] {
+  for value in ["enterprise-cli-fixture" "alternate-enterprise-fixture"] {
+    let result = (run-case "enterprise-diagnostic" {DISPATCH_TAG: $value, DISPATCH_VERSION: "0.4.0"})
+    assert-stopped $result
+    assert-true (($result.stderr | str trim) == "[redacted]") "enterprise credential in tag diagnostic"
+  }
+  print "PASS: both enterprise credentials are redacted from diagnostics"
+
   for lookup in [pulls bump] {
     for noise in ["%FF" "%E0%A4%A" "%FF\n" "%E0%A4%A\n" "Autho\nrization: Bearer stub-bump-token HTTP 401\r\n\tstale-gh-token\n" "stub-\n"] {
       let fault = {lookups: [$lookup], code: 37, stderr: $"($noise)HTTP 403 stub-bump-token", stdout: "stub-bump-token"}
@@ -722,20 +748,33 @@ def test-publication [] {
     print $"PASS: ($item.name) rejected without writes"
   }
 
-  for failure in [release download attestations bundle proof] {
-    let fault = {lookups: [$failure], code: 1}
-    let name = $"failed-($failure)"
-    let result = (run-case $name ($schedule | merge {STUB_FAULT: ($fault | to json --raw)}))
-    assert-stopped $result
-    print $"PASS: ($name) stops scheduled bump"
+  for event in [$schedule $manual $dispatch] {
+    let trigger = ($event.GITHUB_EVENT_NAME? | default "repository_dispatch")
+    for failure in [release download attestations bundle proof] {
+      let fault = {lookups: [$failure], code: 1}
+      let name = $"($trigger)-failed-($failure)"
+      let result = (run-case $name ($event | merge {STUB_FAULT: ($fault | to json --raw)}))
+      assert-stopped $result
+      assert-true ($result.stderr | str contains "failed with exit code 1") $"($name) lost the failing command status"
+      assert-true ((call-summary $result.calls | str join " ") !~ "/archive/") $"($name) fetched unverified source"
+      print $"PASS: ($name) stops before the archive or bump"
+    }
   }
+
+  let changed = {lookups: [download], code: 0, stdout: "changed\n"}
+  let unproven = (run-case "changed-checksums" ($dispatch | merge {STUB_FAULT: ($changed | to json --raw)}))
+  assert-stopped $unproven
+  assert-true ($unproven.stderr | str contains "no provenance attestations") "dispatch must look up the downloaded checksum digest"
+  print "PASS: repository_dispatch rejects changed SHA256SUMS without matching provenance"
 
   for payload in ['{}' '{"attestations":[]}' '{"attestations":[{"bundle_url":"https://example.org/bad"}]}' '{"attestations":[{"bundle":[]}]}' ] {
     let fault = {lookups: [attestations], code: 0, stdout: $payload}
-    let result = (run-case "invalid-attestations" ($schedule | merge {STUB_FAULT: ($fault | to json --raw)}))
-    assert-stopped $result
-    assert-true (($result.calls | last | get cmd) == "curl") "invalid bundle should stop before verification"
-    print "PASS: missing or invalid attestation data stops scheduled bump"
+    for event in [$schedule $dispatch] {
+      let result = (run-case "invalid-attestations" ($event | merge {STUB_FAULT: ($fault | to json --raw)}))
+      assert-stopped $result
+      assert-true (($result.calls | last | get cmd) == "curl") "invalid bundle should stop before verification"
+    }
+    print "PASS: missing or invalid attestation data stops schedule and repository_dispatch"
   }
 
   let published = {tag_name: "v0.4.0", published_at: "2026-12-01T00:00:00Z", draft: false, prerelease: false}
@@ -904,6 +943,10 @@ def test-formulae [] {
   print "PASS: tap and core draft agree on source, Zig and license status"
 
   let legacy = (open --raw ($repo_root | path join "Formula/gitstore.rb"))
+  assert-true ($legacy !~ '(?m)^\s*license\b') "unverified license in Formula/gitstore.rb"
+  assert-true ($legacy !~ '(?m)^\s*head\b') "gitstore must only install its stable release"
+  assert-true ($legacy =~ '(?m)^\s*url "https://github\.com/Eugene3dotdev/z3store/archive/refs/tags/v0\.2\.2\.tar\.gz"$') "wrong gitstore archive"
+  assert-true ($legacy =~ '(?m)^\s*sha256 "c33fc5a6ea001b2d2027aa5d5457702724b6e3164871d375d08f2e697509ba27"$') "wrong gitstore v0.2.2 sha256"
   assert-true ($legacy =~ '(?m)^\s*depends_on "zig@0\.16" => :build$') "missing Zig pin in Formula/gitstore.rb"
   assert-true ($legacy !~ '(?i)eugot' and $legacy =~ 'brew install eugene3dotdev/tap/z3store') "stale gitstore rename"
   assert-true ($legacy =~ '(?m)^\s*homepage "https://github\.com/Eugene3dotdev/z3store"$') "wrong gitstore homepage"
@@ -952,6 +995,8 @@ def run-all [] {
   assert-true ($r4.exit_code == 0) $"dispatch-both-matching must succeed, stderr: ($r4.stderr)"
   let s4 = (call-summary $r4.calls)
   assert-true (not ($s4 | any { |c| $c | str contains "livecheck" })) $"dispatch must not call livecheck: ($s4)"
+  let proofs = ($s4 | where {|c| $c | str starts-with "gh attestation verify " })
+  assert-true (($proofs | length) == 1 and ($proofs.0 | str ends-with $"--source-ref refs/tags/v0.4.0 --source-digest ($commit)")) "dispatch must verify the published tag and commit"
   assert-true (($s4 | last) == (expected-bump "0.4.0")) $"expected bump call last, got: ($s4)"
   assert-token-scope $r4
   print "PASS: repository_dispatch with matching tag and version bumps using dedicated token"

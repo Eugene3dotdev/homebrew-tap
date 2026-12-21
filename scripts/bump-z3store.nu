@@ -165,8 +165,22 @@ def attestation-bundle [entry: record] {
     | checked-json "attestation bundle"
 }
 
-# A Release's target_commitish can be a branch name. Without the upstream
-# dispatch, repeat its proof that the published assets came from this commit.
+# Ignore stored hosts, credentials and socket overrides. Clean up before a
+# caller can exit early, including when a matching PR is already open.
+def with-gh-config [command: closure] {
+  let dir = (mktemp -d -t "z3store-gh.XXXXXXXX")
+  let result = try {
+    with-env {GH_CONFIG_DIR: $dir} { do $command }
+  } catch {|err|
+    rm --permanent -rf $dir
+    error make { msg: $err.msg }
+  }
+  rm --permanent -rf $dir
+  $result
+}
+
+# A Release's target_commitish can be a branch name. Verify the published
+# assets against the peeled commit even when upstream sent the dispatch.
 def verify-checksums [tag: string, commit: string] {
   let dir = (mktemp -d -t "z3store-release.XXXXXXXX")
   try {
@@ -187,13 +201,12 @@ def verify-checksums [tag: string, commit: string] {
       }
       $"($bundle | to json --raw)\n" | save --append $bundles
     }
-    # Keep stored CLI credentials out of bundle verification as well.
-    with-env {GH_CONFIG_DIR: $dir} {
+    with-gh-config {
       (^gh attestation verify $sums --bundle $bundles
         --repo $upstream --signer-workflow $"($upstream)/.github/workflows/release.yml"
         --source-ref $"refs/tags/($tag)" --source-digest $commit
-        | complete | checked $"checksum verification for ($tag) at ($commit)" | ignore)
-    }
+        | complete)
+    } | checked $"checksum verification for ($tag) at ($commit)" | ignore
   } catch {|err|
     ^rm -rf -- $dir
     error make { msg: $err.msg }
@@ -281,8 +294,9 @@ def check-branch [version: string, dry_run: bool] {
   }
 
   let pages = (
-    ^gh api $"repos/($tap)/pulls?state=open&base=main&per_page=100" --paginate --slurp
-    | complete
+    with-gh-config {
+      ^gh api $"repos/($tap)/pulls?state=open&base=main&per_page=100" --hostname github.com --paginate --slurp | complete
+    }
     | gh-list "open pull requests" {|page|
       ($page | describe --detailed).type == "list" and ($page | all $is_pr)
     }
@@ -299,8 +313,9 @@ def check-branch [version: string, dry_run: bool] {
   # An exact name alone never establishes ownership, even after a closed PR.
   let exact_ref = $"refs/heads/($branch)"
   let existing_refs = (
-    ^gh api $"repos/($tap)/git/matching-refs/heads/($branch)"
-    | complete
+    with-gh-config {
+      ^gh api $"repos/($tap)/git/matching-refs/heads/($branch)" --hostname github.com | complete
+    }
     | gh-list "gh api matching-refs" { |entry|
       ($entry.ref? | describe) == "string" and ($entry.ref | str starts-with $exact_ref)
     }
@@ -371,9 +386,7 @@ def prepare-bump [tap_auth: record, dry_run: bool] {
   }
 
   with-env $tap_auth { check-branch $version $dry_run }
-  if $event_name != "repository_dispatch" {
-    verify-checksums $tag $commit
-  }
+  verify-checksums $tag $commit
   let url = $"https://github.com/($upstream)/archive/refs/tags/($tag).tar.gz"
   {url: $url, digest: (archive-sha256 $url $commit)}
 }
@@ -392,8 +405,12 @@ def main [
   }
 
   # Even subprocesses that ignore the tap secret should never inherit it.
-  let secrets = [$bump_token $env.GH_TOKEN? $env.GITHUB_TOKEN? $env.HOMEBREW_GITHUB_API_TOKEN? $env.Z3STORE_READ_TOKEN?]
-  hide-env -i HOMEBREW_TAP_BUMP_TOKEN GH_TOKEN GITHUB_TOKEN HOMEBREW_GITHUB_API_TOKEN Z3STORE_READ_TOKEN GH_HOST
+  let secrets = [
+    $bump_token $env.GH_TOKEN? $env.GITHUB_TOKEN? $env.HOMEBREW_GITHUB_API_TOKEN? $env.Z3STORE_READ_TOKEN?
+    $env.GH_ENTERPRISE_TOKEN? $env.GITHUB_ENTERPRISE_TOKEN?
+  ]
+  hide-env -i HOMEBREW_TAP_BUMP_TOKEN GH_TOKEN GITHUB_TOKEN HOMEBREW_GITHUB_API_TOKEN Z3STORE_READ_TOKEN
+  hide-env -i GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
   let tap_auth = {GH_TOKEN: $bump_token, HOMEBREW_GITHUB_API_TOKEN: $bump_token}
   try {
     let source = (prepare-bump $tap_auth $dry_run)
