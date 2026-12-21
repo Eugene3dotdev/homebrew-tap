@@ -5,6 +5,8 @@
 #     Eugene3dotdev/z3store .github/workflows/release.yml after a release
 #   workflow_dispatch  published commit, optional tag and dry run
 #   schedule           weekly livecheck fallback for a missed dispatch
+# Livecheck candidates (schedule or blank manual tag) may await publication.
+# Explicit tags must already have a published stable release.
 #
 # Authentication and repository assumptions:
 #   - Requires repository secret `HOMEBREW_TAP_BUMP_TOKEN` (fine-grained PAT or
@@ -58,18 +60,23 @@ concurrency:
 jobs:
   bump:
     name: bump-formula-pr
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read # checkout only; push and PR creation use HOMEBREW_TAP_BUMP_TOKEN
     steps:
-      # Clones this public tap into the workspace and links it as
-      # eugene3dotdev/tap. Omit `token` and `brew-gh-api-token` so
-      # setup-homebrew never exports the write secret to GITHUB_ENV or writes a
-      # global git credential; earlier steps (including Nu installation) run
-      # with read-only GITHUB_TOKEN only.
+      # On hosted runners setup-homebrew replaces the workspace and links
+      # eugene3dotdev/tap to it. Only the read-only job token is available.
       - name: Set up Homebrew
         uses: Homebrew/actions/setup-homebrew@c262868c096d909fc278daa87ed9772967331ea3 # 2026.11.02.1
+
+      # Check out the event ref and SHA (checkout's defaults) in that same
+      # workspace, retaining branch history for brew bump-formula-pr.
+      - name: Check out triggering revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       # Pin mise explicitly (verified against jdx/mise release v2026.12.0) so
       # the binary version is not selected at runtime.

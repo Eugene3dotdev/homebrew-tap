@@ -43,6 +43,7 @@ def record-call [cmd: string, args: list] {
   let record = {
     cmd: $cmd
     args: $args
+    default_host: ($env.GH_HOST? == null)
     read_token_absent: ($env.Z3STORE_READ_TOKEN? == null)
     tap_auth: ($gh == "stub-bump-token" and $brew == "stub-bump-token")
     anonymous: ([$gh $brew $env.GITHUB_TOKEN? $env.HOMEBREW_TAP_BUMP_TOKEN?] | all {|t| $t | is-empty })
@@ -55,6 +56,7 @@ def respond [lookup: string, payload: string] {
   if $lookup in $fault.lookups {
     let stdout = ($fault.stdout? | default $payload)
     if $stdout != "" { print -n $stdout }
+    if $lookup == "release" { print -n "\n"; print -n ($fault.status? | default "200") }
     if $fault.non_utf8? == true {
       print -e -n $fault.stderr
       0x[ff] | ^cat out> /dev/stderr
@@ -64,6 +66,7 @@ def respond [lookup: string, payload: string] {
     exit $fault.code
   }
   print -n $payload
+  if $lookup == "release" { print -n "\n200" }
 }
 '
   let brew_src = $preamble + '
@@ -123,12 +126,12 @@ def --wrapped main [...args] {
   let curl_src = $preamble + '
 def --wrapped main [...args] {
   record-call "curl" $args
-  if ($args | drop) != ["-q" "--fail" "--silent" "--show-error" "--location" "--proto" "=https"] { exit 2 }
   let url = ($args | last | into string)
   let api = "https://api.github.com/repos/Eugene3dotdev/z3store"
   let web = "https://github.com/Eugene3dotdev/z3store"
   let digest = ("fixture\n" | hash sha256)
   if ($url | str starts-with $"($api)/releases/tags/") {
+    if ($args | drop) != ["-q" "--silent" "--show-error" "--proto" "=https" "--write-out" "\\n%{http_code}"] { exit 2 }
     let release = {
       tag_name: ($url | path basename)
       target_commitish: "main"
@@ -137,7 +140,10 @@ def --wrapped main [...args] {
       published_at: "2026-12-01T00:00:00Z"
     }
     respond "release" ($release | to json --raw)
-  } else if ($url | str starts-with $"($api)/commits/refs/tags/") {
+    return
+  }
+  if ($args | drop) != ["-q" "--fail" "--silent" "--show-error" "--location" "--proto" "=https"] { exit 2 }
+  if ($url | str starts-with $"($api)/commits/refs/tags/") {
     respond "tag" ({sha: $env.STUB_TAG_COMMIT} | to json --raw)
   } else if ($url | str starts-with $"($web)/releases/download/") and ($url | str ends-with "/SHA256SUMS") {
     respond "download" "fixture\n"
@@ -221,8 +227,9 @@ def run-case [
     []
   }
 
-  # This variable must be absent even on authenticated calls and failures.
+  # Neither variable may reach child processes, even on failures.
   for call in $calls {
+    if not $call.default_host { error make { msg: $"($name) passed GH_HOST to ($call.cmd)" } }
     if not $call.read_token_absent {
       error make { msg: $"($name) passed Z3STORE_READ_TOKEN to ($call.cmd) ($call.args.0)" }
     }
@@ -381,6 +388,19 @@ def assert-token-scope [result: record] {
 }
 
 def test-diagnostics [] {
+  for lookup in [pulls bump] {
+    for noise in ["%FF" "%E0%A4%A" "%FF\n" "%E0%A4%A\n" "Autho\nrization: Bearer stub-bump-token HTTP 401\r\n\tstale-gh-token\n" "stub-\n"] {
+      let fault = {lookups: [$lookup], code: 37, stderr: $"($noise)HTTP 403 stub-bump-token", stdout: "stub-bump-token"}
+      let result = (run-case $"unsafe-($lookup)" {
+        DISPATCH_TAG: "v0.4.0", DISPATCH_VERSION: "0.4.0", STUB_FAULT: ($fault | to json -r)
+      } --workflow)
+      let source = if $lookup == "pulls" { "open pull requests" } else { "brew bump-formula-pr" }
+      let code = if $lookup == "pulls" { 1 } else { 37 }
+      assert-true ($result.exit_code == $code and $result.stdout == "") $"($lookup) leaked output or lost status"
+      assert-true (($result.stderr | str trim) == $"($source) failed with exit code 37 HTTP 403 [redacted]") $"unsafe ($lookup) diagnostic"
+    }
+    print $"PASS: ($lookup) keeps exit and HTTP status through invalid escapes, folded headers and fragments"
+  }
   for item in [
     [lookup detail];
     [pulls "HTTP 403"]
@@ -490,6 +510,13 @@ def test-github-output [] {
     [mismatched ("<" + $pr + ")")]
     [bad-escape $"($pr)?q=%zz"]
     [two-fragments $"($pr)#one#two"]
+    [downgrade ($pr | str replace "https:" "http:")]
+    [userinfo ($pr | str replace "github.com" "user@github.com")]
+    [port ($pr | str replace "github.com" "github.com:443")]
+    [embedded-markdown ("https://other.invalid/?return=[PR](" + $pr + ")")]
+    [broken-markdown ("[PR](" + $pr)]
+    [markdown-junk ("[PR](" + $pr + ")tail")]
+    [markdown-zero ("[PR](" + ($pr | str replace "99" "0") + ")")]
   ] {
     check-pr-link $item.name $item.text $verified
     check-pr-link $"($item.name)-then-valid" $"($item.text)\n($later)" ($verified | insert pr $later)
@@ -499,6 +526,10 @@ def test-github-output [] {
   for item in [
     [name text];
     [bare $pr]
+    [markdown ("[PR](" + $pr + ")")]
+    [host ($pr | str replace "github.com" "GitHub.COM")]
+    [owner ($pr | str replace "Eugene3dotdev" "eugene3dotdev")]
+    [markdown-mixed ("[PR](" + ($pr | str replace "github.com/Eugene" "GitHub.com/eugene") + "/files#diff-42).")]
     [query $"($pr)?q=one%20two&w=1"]
     [fragment $"($pr)#discussion_r42"]
     [files $"($pr)/files"]
@@ -609,7 +640,7 @@ def test-output-limit [] {
   }
   let cleaned = ("A\u{1}\u{85}\u{202e}\u{fffd}B" | safe-output [])
   assert-true ($cleaned == "A B") "unsafe controls or replacement character in diagnostic"
-  for text in ["%FF" "%2525252541" "Autho\nrization: folded" "%25\n73tub-value"] {
+  for text in ["%FF" "%E0%A4%A" "%2525252541" "Autho\nrization: folded" "%25\n73tub-value"] {
     assert-true (($text | safe-output ["stub-value"]) == "[redacted]") "unsafe encoded or wrapped diagnostic"
   }
   print "PASS: diagnostics preserve complete graphemes through position 512 and strip unsafe controls"
@@ -637,7 +668,7 @@ def test-publication [] {
 
   for failure in [release download attestations bundle proof] {
     let fault = {lookups: [$failure], code: 1}
-    let name = if $failure == "release" { "unpublished-stable-tag" } else { $"failed-($failure)" }
+    let name = $"failed-($failure)"
     let result = (run-case $name ($schedule | merge {STUB_FAULT: ($fault | to json --raw)}))
     assert-stopped $result
     print $"PASS: ($name) stops scheduled bump"
@@ -652,7 +683,47 @@ def test-publication [] {
   }
 
   let published = {tag_name: "v0.4.0", published_at: "2026-12-01T00:00:00Z", draft: false, prerelease: false}
-  for change in [{draft: true} {prerelease: true} {tag_name: "v0.4.1"} {target_commitish: $other}] {
+  let missing = '{"message":"Not Found","status":"404"}'
+  for item in [
+    [name status body];
+    [missing 404 $missing]
+    [draft 200 ($published | merge {draft: true, published_at: null} | to json -r)]
+    [prerelease 200 ($published | merge {prerelease: true} | to json -r)]
+  ] {
+    let fault = {lookups: [release], code: 0, status: $item.status, stdout: $item.body}
+    for event in [$schedule ($manual | update INPUT_TAG "") $manual $dispatch] {
+      let result = (run-case $item.name ($event | merge {STUB_FAULT: ($fault | to json -r)}) --workflow)
+      assert-token-scope $result
+      let calls = ($result.calls | each {|c| $c.args | last })
+      assert-true (($calls | last) == "https://api.github.com/repos/Eugene3dotdev/z3store/releases/tags/v0.4.0") "must stop at publication"
+      if $event == $manual or $event == $dispatch {
+        assert-stopped $result
+      } else {
+        let expected = {formula: "eugene3dotdev/tap/z3store", tag: "v0.4.0", status: "release-pending", retry: "next-run"}
+        assert-true ($result.exit_code == 0 and $result.stderr == "") $"($item.name) should defer discovery"
+        assert-true (($result.stdout | from json --strict) == $expected) "unexpected pending release fields"
+        assert-true (($calls | length) == 3 and ($result.calls | first | get args.0) == "livecheck") "only discovery may defer"
+      }
+    }
+    print $"PASS: ($item.name) defers livecheck only and rejects asserted publication"
+  }
+
+  for failure in [
+    [status code body];
+    [401 0 $missing] [403 0 $missing] [429 0 $missing] [500 0 $missing] [503 0 $missing]
+    [404 28 $missing] [404 0 "["] [404 0 "{}"] [404 0 '{"message":"Bad credentials"}']
+    [404 0 '{"message":"Not Found","status":null}'] [404 0 '{"message":"Not Found","status":"503"}']
+    [200 0 $missing] [200 0 "{"] [200 0 '{"tag_name":"v0.4.0","draft":true}']
+    [000 0 $missing] [bad 0 $missing]
+  ] {
+    let fault = {lookups: [release], code: $failure.code, status: $failure.status, stdout: $failure.body, stderr: "HTTP 404"}
+    let result = (run-case "bad-discovery" ($schedule | merge {STUB_FAULT: ($fault | to json -r)}))
+    assert-stopped $result
+    assert-true (($result.calls | length) == 3 and $result.stdout == "") "release lookup failure must stop discovery"
+  }
+  print "PASS: discovery rejects transport, HTTP, schema and JSON failures despite misleading 404 text"
+
+  for change in [{tag_name: "v0.4.1"} {target_commitish: $other} {draft: "true"} {draft: true, tag_name: "v0.5.0"} {published_at: null}] {
     let name = $"bad-release-($change | columns | first)"
     let fault = {lookups: [release], code: 0, stdout: ($published | merge $change | to json --raw)}
     let result = (run-case $name ($schedule | merge {STUB_FAULT: ($fault | to json --raw)}))
@@ -739,7 +810,28 @@ def test-retries [] {
   print "PASS: Homebrew failure reaches the caller"
 }
 
+def test-formulae [] {
+  let sources = (["Formula/z3store.rb" "drafts/homebrew-core/Formula/z3store.rb"] | each {|file|
+    let text = (open --raw ($repo_root | path join $file))
+    let urls = ($text | parse --regex '(?m)^\s*url "([^"]+)"$' | get capture0)
+    let hashes = ($text | parse --regex '(?m)^\s*sha256 "([^"]+)"$' | get capture0)
+    assert-true (($urls | length) == 1 and $urls.0 =~ '^https://github\.com/Eugene3dotdev/z3store/archive/refs/tags/v[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz$') $"noncanonical release URL in ($file)"
+    assert-true (($hashes | length) == 1 and $hashes.0 =~ '^[0-9a-f]{64}$') $"invalid sha256 in ($file)"
+    assert-true ($text =~ '(?m)^\s*depends_on "zig@0\.16" => :build$') $"missing Zig pin in ($file)"
+    assert-true ($text !~ '(?m)^\s*license\b') $"unverified license in ($file)"
+    {url: $urls.0, sha256: $hashes.0}
+  })
+  assert-true ($sources.0 == $sources.1) "tap and core draft must use the same release URL and sha256"
+  print "PASS: tap and core draft agree on source, Zig and license status"
+
+  let legacy = (open --raw ($repo_root | path join "Formula/gitstore.rb"))
+  assert-true ($legacy !~ '(?i)eugot' and $legacy =~ 'brew install eugene3dotdev/tap/z3store') "stale gitstore rename"
+  assert-true ($legacy =~ '(?m)^\s*homepage "https://github\.com/Eugene3dotdev/z3store"$') "wrong gitstore homepage"
+  print "PASS: gitstore points to the renamed tap"
+}
+
 def run-all [] {
+  test-formulae
   make-stubs
 
   # 1. repository_dispatch: neither tag nor version -> fail closed, no brew/gh
@@ -937,10 +1029,14 @@ def run-all [] {
   # 18. Workflow wiring check on .github/workflows/bump.yml
   let wf = (open $workflow_path)
   let job = $wf.jobs.bump
-  assert-true (($job.permissions.contents? | default "") == "read") "job GITHUB_TOKEN contents permission must be read-only"
-  assert-true (($job.permissions.pull-requests? | default "") == "") "job GITHUB_TOKEN must not request pull-requests write"
+  assert-true ($wf.permissions == {} and $job.permissions == {contents: read}) "only job contents read is allowed"
+  assert-true ($job.runs-on == "ubuntu-24.04") "bump runner must be pinned"
+  let checkout = $job.steps.1
+  assert-true ($job.steps.0.uses =~ '^Homebrew/actions/setup-homebrew@' and $checkout.uses =~ '^actions/checkout@') "checkout must follow workspace setup"
+  assert-true ($checkout.with == {fetch-depth: 0, persist-credentials: false}) "checkout must use the event ref and workspace without persisting credentials"
+  assert-true (($job.steps | last | get name) == "Bump formula") "bump must follow checkout"
   let bump_step = ($job.steps | where name == "Bump formula" | first)
-  assert-true ($bump_step.run | str contains "scripts/bump-z3store.nu") "Bump formula step must invoke scripts/bump-z3store.nu"
+  assert-true ($bump_step.working-directory? == null and $bump_step.run =~ '(?m)^\s*\^nu scripts/bump-z3store\.nu ') "bump must use the workspace script"
   assert-true (($bump_step.env.HOMEBREW_TAP_BUMP_TOKEN? | default "") == '${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}') "Bump formula step must pass HOMEBREW_TAP_BUMP_TOKEN secret"
   assert-true (($bump_step.env.DISPATCH_TAG? | default "") == '${{ github.event.client_payload.tag }}') "Bump formula step must pass DISPATCH_TAG"
   assert-true (($bump_step.env.DISPATCH_VERSION? | default "") == '${{ github.event.client_payload.version }}') "Bump formula step must pass DISPATCH_VERSION"
@@ -965,6 +1061,7 @@ def run-all [] {
     assert-true (not ($job_env_json | str contains $secret_name)) $"job ($job_entry.job_id) env must not reference ($secret_name): ($job_env_json)"
 
     for step in ($job_entry.job_def.steps? | default []) {
+      assert-true (not ($step.run? | default "" | str contains '${{')) "run blocks must pass inputs through env"
       let step_name = ($step.name? | default "<unnamed>")
       let step_with = ($step.with? | default {})
       let step_with_json = ($step_with | to json --raw)

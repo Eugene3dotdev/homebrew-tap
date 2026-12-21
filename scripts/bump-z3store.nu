@@ -16,10 +16,14 @@ def failure-message [source: string, result: record] {
     'HTTP [45][0-9]{2}(?: forbidden)?' '503 Service Unavailable' 'returned error: [45][0-9]{2}'
     'source digest mismatch' 'could not resolve host' 'connection timed out'
   ]
-  # ansi strip removes tabs, which would hide a folded header's indentation.
+  # Discard even a split header name and its continuations before extracting
+  # the reason. A credential can itself contain a plausible HTTP status.
+  let header = ('(?i)' + ("authorization:" | split chars | str join '\s*') + '[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*')
+  # A malformed percent escape can end immediately before a status. Match
+  # that boundary without decoding or copying the escape into the message.
   let reason = ($detail | str replace --all "\t" " " | ansi strip
-    | str replace --all --regex '(?i)authorization[ \t]*:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*' ""
-    | parse --regex ('(?i)\b(?<reason>' + ($reasons | str join '|') + ')\b')
+    | str replace --all --regex $header " "
+    | parse --regex ('(?i)(?:\b|%[0-9a-f]{1,2})(?<reason>' + ($reasons | str join '|') + ')\b')
     | get -o 0.reason | default "")
   let label = if $binary { "[non-utf8 stderr]" } else { "" }
   $"($source) failed with exit code ($result.exit_code) ($reason) ($label) [redacted]"
@@ -60,16 +64,18 @@ export def safe-output [secrets: list] {
 def tap-pr [stdout: string] {
   let component = '(?:[A-Za-z0-9._~!$&*+,;=:@/?-]|%[0-9A-Fa-f]{2})*'
   let pattern = (r#'\A(?<left>[(<"'`\[]?)'#
-    + '(?<pr>https://github\.com/' + $tap + '/pull/[1-9][0-9]*)'
+    + 'https://(?i:github\.com/' + $tap + ')/pull/(?<number>[1-9][0-9]*)'
     + '(?:/(?:files|commits|checks))?'
     + '(?:\?' + $component + ')?(?:#' + $component + ')?'
     + r#'(?<right>[)>"'`\]]?)[.,;:!]*\z'#)
 
   # Preserve tabs and carriage returns that ansi strip would delete.
-  $stdout | str replace -ar '\s+' ' ' | ansi strip | split row ' '
+  let number = ($stdout | str replace -ar '\s+' ' ' | ansi strip | split row ' '
+    | each {|token| $token | str replace -r '^\[[^\[\]]+\]\(' '(' }
     | parse --regex $pattern
     | where {|m| ($m.left + $m.right) in ['' '()' '<>' '""' "''" '``' '[]'] }
-    | get -o 0.pr
+    | get -o 0.number)
+  if $number != null { $"https://github.com/($tap)/pull/($number)" }
 }
 
 # Homebrew may print arbitrary text, including transformed credentials. Only
@@ -95,13 +101,18 @@ def checked [source: string] {
   $result.stdout
 }
 
-def checked-json [source: string] {
-  let stdout = ($in | checked $source)
+def strict-json [source: string] {
+  let stdout = $in
   try {
     $stdout | from json --strict
   } catch {
     error make { msg: $"invalid JSON from ($source)" }
   }
+}
+
+def checked-json [source: string] {
+  let stdout = ($in | checked $source)
+  $stdout | strict-json $source
 }
 
 def public-get [url: string] {
@@ -188,15 +199,36 @@ def verify-checksums [tag: string, commit: string] {
   ^rm -rf -- $dir
 }
 
-def release-commit [tag: string, expected: string] {
-  let release = (upstream-json $"releases/tags/($tag)" "GitHub Release")
-  match $release {
-    {tag_name: $name, draft: false, prerelease: false, published_at: $date} if (
-      $name == $tag and ($date | describe) == "string" and ($date | str trim | is-not-empty)
-    ) => {}
-    _ => { error make { msg: $"expected a published stable GitHub Release for ($tag)" } }
+def published-release [tag: string, discovery: bool] {
+  # Git tags can precede publication. Read curl's final HTTP status separately
+  # from the body, and check transport success before interpreting either.
+  let url = $"https://api.github.com/repos/($upstream)/releases/tags/($tag)"
+  let stdout = (^curl -q --silent --show-error --proto "=https" --write-out "\\n%{http_code}" $url
+    | complete | checked "GitHub Release")
+  let response = ($stdout
+    | parse --regex '(?s)\A(?<body>.*)\n(?<status>[0-9]{3})\z' | get -o 0)
+  if $response == null { error make { msg: "invalid GitHub Release response" } }
+  if $response.status != "200" {
+    if $discovery and $response.status == "404" {
+      let missing = ($response.body | strict-json "GitHub Release")
+      if $missing.message? == "Not Found" and ("status" not-in $missing or $missing.status == "404") { return null }
+    }
+    error make { msg: $"GitHub Release lookup failed with HTTP ($response.status)" }
   }
+  let release = ($response.body | strict-json "GitHub Release")
+  match $release {
+    {tag_name: $name, draft: $draft, prerelease: $pre, published_at: $date} if (
+      $name == $tag and ($draft | describe) == "bool" and ($pre | describe) == "bool"
+    ) => {
+      let published = (($date | describe) == "string" and ($date | str trim | is-not-empty))
+      if not $draft and not $pre and $published { return $release }
+      if $discovery and ($draft or $pre) and ($published or ($draft and $date == null)) { return null }
+    }
+  }
+  error make { msg: $"expected a published stable GitHub Release for ($tag)" }
+}
 
+def release-commit [tag: string, expected: string, release: record] {
   # The commits endpoint peels annotated tags, just as the publisher does.
   let named = (upstream-json $"commits/refs/tags/($tag)" "tag commit")
   let commit = ($named.sha? | default "")
@@ -282,7 +314,7 @@ def prepare-bump [tap_auth: record, dry_run: bool] {
     error make { msg: $"($event_name) requires a full 40-hex published commit SHA" }
   }
 
-  let tag = match $event_name {
+  let requested = match $event_name {
     "repository_dispatch" => {
       let dispatch_tag = ($env.DISPATCH_TAG? | default "")
       if ($dispatch_tag | str trim | is-empty) {
@@ -293,10 +325,12 @@ def prepare-bump [tap_auth: record, dry_run: bool] {
       }
       $dispatch_tag
     }
-    "workflow_dispatch" if ($env.INPUT_TAG? | default "" | is-not-empty) => $env.INPUT_TAG
-    _ => { livecheck-tag }
+    "workflow_dispatch" => ($env.INPUT_TAG? | default "")
+    "schedule" => ""
   }
 
+  let discovery = $requested == ""
+  let tag = if $discovery { livecheck-tag } else { $requested }
   let version = ($tag | str substring 1..)
   if not ($tag | str starts-with "v") or $version !~ $stable_version {
     error make { msg: $"refusing tag '($tag)': expected vX.Y.Z" }
@@ -315,7 +349,12 @@ def prepare-bump [tap_auth: record, dry_run: bool] {
     exit 0
   }
 
-  let commit = (release-commit $tag $expected)
+  let release = (published-release $tag $discovery)
+  if $release == null {
+    print ({formula: $formula, tag: $tag, status: "release-pending", retry: "next-run"} | to json --raw)
+    exit 0
+  }
+  let commit = (release-commit $tag $expected $release)
   with-env $tap_auth { check-branch $version $dry_run }
   if $event_name != "repository_dispatch" {
     verify-checksums $tag $commit
