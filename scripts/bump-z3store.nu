@@ -25,31 +25,50 @@ def failure-message [source: string, result: record] {
   $"($source) failed with exit code ($result.exit_code) ($reason) ($label) [redacted]"
 }
 
-# Inspect the original and percent-decoded text before cutting it to size.
-# Stop at the first sensitive line, including any header continuations.
-def safe-output [secrets: list] {
+# Check the entire diagnostic before truncation. A line break can split even
+# the first few characters of a credential or a percent escape.
+export def safe-output [secrets: list] {
   let output = $in
   if ($output | describe) != "string" { return "[redacted]" }
-  # Match GitHub schemes separately so the prefix comes from the token body.
-  # The first five letters of github_pat_ also occur in every github.com URL.
+  let text = ($output | ansi strip)
   let scheme = '(?i)(?:github_pat_|gh[pousr]_)'
-  let prefixes = ($secrets | compact | each {|s|
-    $s | str trim | str replace --regex ('^' + $scheme) "" | str substring -g 0..<5
-  } | where {|p| $p != "" })
-  mut safe = ""
-  for line in ($output | ansi strip | lines) {
-    let decoded = try { $line | url decode } catch { null }
-    let sensitive = ($decoded == null or $decoded =~ '(?i)authorization\s*:' or
-      $line =~ $scheme or $decoded =~ $scheme or
-      ($prefixes | any {|p| ($line | str contains $p) or ($decoded | str contains $p) }))
-    if $sensitive {
-      $safe += " [redacted]"
-      break
-    }
-    $safe += $" ($line)"
-    if ($safe | str length -g) > 512 { break }
+  # Match each nonempty line of an opaque secret. Use the body of structured
+  # tokens so the common "githu" prefix never masks a GitHub URL.
+  let fragments = ($secrets | compact | each {|s| $s | lines } | flatten
+    | each {|line|
+      let body = ($line | str replace -ar '[\s\p{C}]+' '' | str replace -r ('^' + $scheme) '')
+      [($body | str substring -g 0..<5) ($body | str substring -g (-25)..)]
+    } | flatten | where {|s| $s != "" })
+  mut probe = $text
+  for depth in 0..4 {
+    let joined = ($probe | str replace -ar '[\s\p{C}]+' '')
+    if $joined =~ $scheme or $joined =~ '(?i)authorization:' or (
+      $fragments | any {|s| $joined | str contains $s }
+    ) { return "[redacted]" }
+    if $joined !~ '%[0-9a-fA-F]{2}' { break }
+    if $depth == 4 { return "[redacted]" }
+    let decoded = try { $joined | url decode } catch { null }
+    if $decoded == null { return "[redacted]" }
+    $probe = $decoded
   }
-  $safe | str replace --all --regex '[\p{C}\s]+' " " | str trim | str substring -g 0..<512
+  # Preserve U+200D in joined emoji and cut only at a grapheme boundary.
+  $text | str replace -ar '[[\p{C}&&[^\u{200D}]]\s\u{FFFD}]+' ' ' | str trim | str substring -g 0..<512
+}
+
+# Homebrew may print arbitrary text, including transformed credentials. Only
+# the canonical tap PR link can contribute to the verified source summary.
+def bump-summary [source: record, stdout: any, dry_run: bool] {
+  let fields = {formula: $formula, url: $source.url, sha256: $source.digest}
+  if $dry_run { return ({dry-run: true} | merge $fields) }
+  if ($stdout | describe) == "string" {
+    let pr = ($stdout | ansi strip
+      | parse --regex '\b(?<pr>https://github\.com/Eugene3dotdev/homebrew-tap/pull/[1-9][0-9]*)\b'
+      | get -o 0.pr)
+    if $pr != null {
+      return ($fields | insert pr $pr)
+    }
+  }
+  $fields
 }
 
 # Nu 0.108 can pass stdout down a pipeline even when the command failed.
@@ -229,11 +248,9 @@ def check-branch [version: string, dry_run: bool] {
     }
     | where ref == $exact_ref
   )
-  if ($existing_refs | is-not-empty) {
+  if not $dry_run and ($existing_refs | is-not-empty) {
     let tip = ($existing_refs.0.object?.sha? | default "unknown")
-    let message = $"preserving existing ($exact_ref) at ($tip)"
-    if not $dry_run { error make { msg: $message } }
-    print $"dry run only: ($message)"
+    error make { msg: $"preserving existing ($exact_ref) at ($tip)" }
   }
 }
 
@@ -306,23 +323,23 @@ def main [
   }
 
   # Even subprocesses that ignore the tap secret should never inherit it.
-  let secrets = [$bump_token $env.GH_TOKEN? $env.GITHUB_TOKEN? $env.HOMEBREW_GITHUB_API_TOKEN?]
-  hide-env -i HOMEBREW_TAP_BUMP_TOKEN GH_TOKEN GITHUB_TOKEN HOMEBREW_GITHUB_API_TOKEN GH_HOST
+  let secrets = [$bump_token $env.GH_TOKEN? $env.GITHUB_TOKEN? $env.HOMEBREW_GITHUB_API_TOKEN? $env.Z3STORE_READ_TOKEN?]
+  hide-env -i HOMEBREW_TAP_BUMP_TOKEN GH_TOKEN GITHUB_TOKEN HOMEBREW_GITHUB_API_TOKEN Z3STORE_READ_TOKEN GH_HOST
   let tap_auth = {GH_TOKEN: $bump_token, HOMEBREW_GITHUB_API_TOKEN: $bump_token}
-  let bump = try {
+  try {
     let source = (prepare-bump $tap_auth $dry_run)
     let flags = if $dry_run { ["--dry-run"] } else { [] }
-    with-env $tap_auth {
+    let bump = (with-env $tap_auth {
       ^brew bump-formula-pr --no-browse --no-fork ...$flags --url $source.url --sha256 $source.digest $formula
         | complete
+    })
+    if $bump.exit_code != 0 {
+      print -e (failure-message "brew bump-formula-pr" $bump | safe-output $secrets)
+      exit $bump.exit_code
     }
+    bump-summary $source $bump.stdout $dry_run | to json --raw
   } catch {|err|
     print -e ($err.msg | safe-output $secrets)
     exit 1
   }
-  if $bump.exit_code != 0 {
-    print -e (failure-message "brew bump-formula-pr" $bump | safe-output $secrets)
-    exit $bump.exit_code
-  }
-  $bump.stdout | safe-output $secrets
 }

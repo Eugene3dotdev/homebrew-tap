@@ -43,6 +43,7 @@ def record-call [cmd: string, args: list] {
   let record = {
     cmd: $cmd
     args: $args
+    read_token_absent: ($env.Z3STORE_READ_TOKEN? == null)
     tap_auth: ($gh == "stub-bump-token" and $brew == "stub-bump-token")
     anonymous: ([$gh $brew $env.GITHUB_TOKEN? $env.HOMEBREW_TAP_BUMP_TOKEN?] | all {|t| $t | is-empty })
   }
@@ -194,6 +195,7 @@ def run-case [
     HOMEBREW_GITHUB_API_TOKEN: "stale-setup-token"
     GH_TOKEN: "stale-gh-token"
     GITHUB_TOKEN: "stale-actions-token"
+    Z3STORE_READ_TOKEN: "caller-read-only"
     DISPATCH_TAG: ""
     DISPATCH_VERSION: ""
     DISPATCH_COMMIT: $commit
@@ -207,9 +209,9 @@ def run-case [
     if $workflow {
       let command = (open $workflow_path | get jobs.bump.steps | where name == "Bump formula" | first | get run)
       cd $repo_root
-      ^$nu_bin -c $command | complete
+      ^$nu_bin -n -c $command | complete
     } else {
-      ^$nu_bin $bump_script ...$argv | complete
+      ^$nu_bin -n $bump_script ...$argv | complete
     }
   })
 
@@ -217,6 +219,13 @@ def run-case [
     open --raw $log_file | lines | where { |l| $l | is-not-empty } | each { |l| $l | from json }
   } else {
     []
+  }
+
+  # This variable must be absent even on authenticated calls and failures.
+  for call in $calls {
+    if not $call.read_token_absent {
+      error make { msg: $"($name) passed Z3STORE_READ_TOKEN to ($call.cmd) ($call.args.0)" }
+    }
   }
 
   {
@@ -444,42 +453,58 @@ def test-command-output [] {
   let fallback = (run-case "unknown-failure" ($manual | merge {STUB_FAULT: ($fault | to json --raw)}))
   assert-true ($fallback.exit_code == 37 and ($fallback.stderr | str trim) == "brew bump-formula-pr failed with exit code 37 [redacted]") "header mistaken for failure reason"
   print "PASS: an ambiguous failure suppresses the entire folded header"
-
-  for detail in [$padding "stub-bump-token" "%73tub%2Dbump%2Dtoken" "stub-bump-" "stub-" $auth] {
-    let fault = {lookups: [bump], code: 0, stdout: $"Created pull request\n($detail)", stderr: "stale-gh-token"}
-    let result = (run-case "bump-output" ($manual | merge {STUB_FAULT: ($fault | to json --raw)}) --workflow)
-    assert-true ($result.exit_code == 0 and $result.stderr == "") "unexpected bump failure"
-    let message = ($result.stdout | str trim)
-    assert-true (($message | str starts-with "Created pull request") and ($message | str length) <= 512) "lost or oversized success output"
-    assert-true ($message !~ 'stub[-%]|%73|sample-value|space-part|tab-part') "sensitive success output"
-  }
-  print "PASS: Homebrew success output stays useful, sanitized and bounded"
 }
 
 def test-github-output [] {
   let pr = "https://github.com/Eugene3dotdev/homebrew-tap/pull/99"
   let url = "https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v0.4.0.tar.gz"
-  let old = ($url | str replace "v0.4.0" "v0.3.1")
-  let diff = $'==> replace "($old)" with "($url)"'
+  let verified = {formula: "eugene3dotdev/tap/z3store", url: $url, sha256: (archive $commit | hash sha256)}
   let dispatch = {DISPATCH_TAG: "v0.4.0", DISPATCH_VERSION: "0.4.0"}
   let manual = {GITHUB_EVENT_NAME: "workflow_dispatch", INPUT_TAG: "v0.4.0", DRY_RUN: "true"}
+  let opaque = "private-first-line\nunrelated-second-line"
+  let invalid = [
+    ($pr | str replace "homebrew-tap" "other")
+    ($pr | str replace "github.com" "githubXcom")
+    ($pr | str replace "99" "0")
+    ($pr | str replace "99" "012")
+    $"($pr)x"
+    $"x($pr)"
+  ] | str join " "
+  let no_pr = {lookups: [bump], code: 0, stdout: $invalid}
+  let result = (run-case "invalid-links" ($dispatch | merge {STUB_FAULT: ($no_pr | to json -r)}) --workflow)
+  assert-true ($result.exit_code == 0 and $result.stderr == "" and ($result.stdout | str trim) == ($verified | to json -r)) "unexpected PR link"
+  print "PASS: unrelated and malformed PR links are omitted"
 
   for item in [
     {scheme: "github_pat_", body: ("11ABCDEF0123456789ABCD_" + ("Z" | fill -c "Z" -w 59))}
     {scheme: "ghs_", body: ("88ZYXWVU" + ("K" | fill -c "K" -w 28))}
   ] {
     let token = ($item.scheme + $item.body)
-    let auth = {HOMEBREW_TAP_BUMP_TOKEN: $token}
+    let auth = {HOMEBREW_TAP_BUMP_TOKEN: $token, Z3STORE_READ_TOKEN: $opaque}
+    let encoded = ($token | encode hex | str replace -ar '..' '%$0')
+    let prefix = ($item.body | str substring -g 0..<5)
+    let wrapped = $"($item.body | str substring 0..<4)\r\n  ($item.body | str substring 4..)"
+    let details = [
+      $token $item.scheme ($item.scheme + ($prefix | str substring 0..<4)) $prefix $encoded
+      ($prefix | encode hex | str replace -ar '..' '%$0')
+      ($encoded | str replace -a '%' '%25') $wrapped ($item.body | str substring (-25)..) $opaque
+      $"Authorization: Bearer\r\n\t($token)"
+    ]
     for mode in [
-      {name: "normal", event: $dispatch, output: $"github-actions[bot] created ($pr)"}
-      {name: "preview", event: $manual, output: $diff}
+      {name: "normal", event: $dispatch, expected: ($verified | insert pr $pr)}
+      {name: "preview", event: $manual, expected: ({dry-run: true} | merge $verified)}
     ] {
-      let fault = {lookups: [bump], code: 0, stdout: $mode.output}
-      let input = ($auth | merge $mode.event | merge {STUB_FAULT: ($fault | to json --raw)})
-      let result = (run-case $mode.name $input --workflow)
-      let args = ($result.calls | last | get args)
-      assert-true (("--dry-run" in $args) == ($mode.name == "preview")) "wrong bump mode"
-      assert-true ($result.exit_code == 0 and $result.stderr == "" and ($result.stdout | str trim) == $mode.output) $"($mode.name) lost GitHub URL"
+      for detail in $details {
+        let output = $"($invalid)\n($detail)\ncreated (ansi green)($pr)(ansi reset)?extra=unsafe\nsha256=fake"
+        let fault = {lookups: [bump], code: 0, stdout: $output, stderr: $detail}
+        let input = ($auth | merge $mode.event | merge {STUB_FAULT: ($fault | to json --raw)})
+        let result = (run-case $mode.name $input --workflow)
+        let args = ($result.calls | last | get args)
+        assert-true (("--dry-run" in $args) == ($mode.name == "preview")) "wrong bump mode"
+        assert-true ($result.exit_code == 0 and $result.stderr == "") $"($mode.name) unexpected failure or stderr"
+        assert-true (($result.stdout | str trim) == ($mode.expected | to json -r)) $"($mode.name) must emit only verified fields"
+      }
+      print $"PASS: ($item.scheme) ($mode.name) reports only the expected source and PR fields"
     }
 
     let fault = {lookups: [archive], code: 22, stderr: "curl: (22) The requested URL returned error: 404"}
@@ -488,35 +513,64 @@ def test-github-output [] {
     assert-stopped $result
     let expected = $"fetch ($url) failed with exit code 22 returned error: 404 [redacted]"
     assert-true ($result.exit_code == 1 and ($result.stderr | str trim) == $expected) "lost archive diagnostic"
-    print $"PASS: ($item.scheme) preserves bump URLs, previews and archive errors"
+    print $"PASS: ($item.scheme) preserves archive errors"
+  }
+}
 
-    let encoded = ($token | encode hex | str replace -ar '..' '%$0')
-    let prefix = ($item.body | str substring -g 0..<5)
-    for detail in [
-      $token $item.scheme ($item.scheme + ($prefix | str substring 0..<4)) $prefix $encoded
-      ($prefix | encode hex | str replace -ar '..' '%$0')
-      $"Authorization: Bearer\r\n\t($token)"
-    ] {
-      let fault = {lookups: [bump], code: 0, stdout: $"Created PR\n($detail)\nEND"}
-      let input = ($auth | merge $dispatch | merge {STUB_FAULT: ($fault | to json --raw)})
-      let result = (run-case "redact-github" $input --workflow)
-      assert-true ($result.exit_code == 0 and $result.stderr == "") "unexpected bump failure"
-      assert-true (($result.stdout | str trim) == "Created PR [redacted]") "sensitive GitHub output"
+def test-read-token [] {
+  for item in [
+    {kind: "structured", scheme: "ghp_", body: "ABcDE0123456789readFixtureOnly42"}
+    {kind: "opaque", scheme: "", body: "unrelated-private\nsecond-private-part"}
+  ] {
+    let token = ($item.scheme + $item.body)
+    let input = {Z3STORE_READ_TOKEN: $token, GITHUB_EVENT_NAME: "schedule"}
+    let echo = {lookups: [bump], code: 0, stdout: $item.body, stderr: $token}
+    let result = (run-case "anonymous-read" ($input | merge {STUB_FAULT: ($echo | to json -r)}) --workflow)
+    assert-true ($result.exit_code == 0 and ($result.calls | last | get args.0) == "bump-formula-pr") "incomplete scheduled bump"
+    assert-true ($result.stderr == "" and $result.stdout !~ 'ABcDE|private|ghp_') "read token in bump result"
+    assert-token-scope $result
+    for lookup in [pulls proof bump] {
+      let fault = {lookups: [$lookup], code: 37, stdout: $token, stderr: $"HTTP 403 ($item.body)"}
+      let failed = (run-case "read-failure" ($input | merge {STUB_FAULT: ($fault | to json -r)}) --workflow)
+      assert-token-scope $failed
+      let code = if $lookup == "bump" { 37 } else { 1 }
+      assert-true ($failed.exit_code == $code and $failed.stdout == "") $"wrong ($lookup) failure"
+      assert-true ($failed.stderr =~ 'exit code 37 HTTP 403 \[redacted\]' and $failed.stderr !~ 'ABcDE|private|ghp_') "read token in failure"
     }
-    print $"PASS: ($item.scheme) credentials and shortened bodies stay redacted"
+    let encoded = ($item.body | encode hex | str replace -ar '..' '%25$0')
+    let wrapped = $"($item.body | str substring 0..<3)\n($item.body | str substring 3..)"
+    for tag in [$token $item.body $encoded $wrapped ($item.body | lines | last) ($item.body | str substring (-25)..)] {
+      let result = (run-case "invalid-tag" {Z3STORE_READ_TOKEN: $token, DISPATCH_TAG: $tag, DISPATCH_VERSION: "0.4.0"} --workflow)
+      assert-true ($result.exit_code == 1 and ($result.calls | is-empty)) "expected early tag failure"
+      assert-true ($result.stdout == "" and ($result.stderr | str trim) == "[redacted]") "sensitive tag in diagnostic"
+    }
+    print $"PASS: ($item.kind) read token stays out of children and diagnostics"
   }
 }
 
 def test-output-limit [] {
-  let padding = ("a" | fill -c "a" -w 511)
-  let fault = {lookups: [bump], code: 0, stdout: $"($padding)🍺 Created PR"}
-  let result = (run-case "unicode-limit" {
-    DISPATCH_TAG: "v0.4.0", DISPATCH_VERSION: "0.4.0"
-    STUB_FAULT: ($fault | to json --raw)
-  } --workflow)
-  assert-true ($result.exit_code == 0 and $result.stderr == "") "unexpected bump failure"
-  assert-true (($result.stdout | str trim) == $"($padding)🍺") "split or lost the 512th grapheme"
-  print "PASS: Homebrew output ends on a complete grapheme"
+  # Exercise the diagnostic path directly. Success summaries never echo prose.
+  use ../scripts/bump-z3store.nu safe-output
+  for cluster in ["z" "🍺" "👍🏽" "🇦🇹" "e\u{301}" "漢" "é" "👩‍💻" "👨‍👩‍👧‍👦" "❤️" "👩🏽‍💻"] {
+    for size in [511 512] {
+      let padding = ("a" | fill -c "a" -w ($size - 1))
+      let expected = ($padding + $cluster)
+      let exact = ($expected | safe-output [])
+      assert-true ($exact == $expected and ($exact | str length -g) == $size) $"altered ($cluster) at ($size)"
+      if $size == 512 {
+        for tail in ["x" "longer!"] {
+          let capped = ($expected + $tail | safe-output [])
+          assert-true ($capped == $expected and ($capped | str length -g) == 512 and $capped !~ '\u{FFFD}') $"split ($cluster)"
+        }
+      }
+    }
+  }
+  let cleaned = ("A\u{1}\u{85}\u{202e}\u{fffd}B" | safe-output [])
+  assert-true ($cleaned == "A B") "unsafe controls or replacement character in diagnostic"
+  for text in ["%FF" "%2525252541" "Autho\nrization: folded" "%25\n73tub-value"] {
+    assert-true (($text | safe-output ["stub-value"]) == "[redacted]") "unsafe encoded or wrapped diagnostic"
+  }
+  print "PASS: diagnostics preserve complete graphemes through position 512 and strip unsafe controls"
 }
 
 def test-publication [] {
@@ -602,6 +656,7 @@ def test-retries [] {
     let bumps = ($calls | where {|c| $c | str starts-with "brew bump-formula-pr "})
     let expected = (expected-bump "0.4.0" | str replace "--url" "--dry-run --url")
     assert-true ($bumps == [$expected]) $"($name) must preview exactly once: ($calls)"
+    assert-true (($result.stdout | from json --strict | get dry-run) == true) "occupied branch must still yield one preview"
     print $"PASS: ($name) performs zero writes"
   }
 
@@ -923,6 +978,7 @@ def run-all [] {
   test-diagnostics
   test-command-output
   test-github-output
+  test-read-token
   test-output-limit
   test-retries
   test-read-failures
