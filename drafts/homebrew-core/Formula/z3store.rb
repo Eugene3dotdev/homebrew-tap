@@ -1,8 +1,6 @@
 # Draft for a future Homebrew/homebrew-core submission. Not submitted.
-# BLOCKED on an unverified upstream license (TEO-809): the pinned v0.3.1
-# archive has no LICENSE file, so `license` is omitted rather than invented.
-# Readiness and blockers: packaging/homebrew-core/READINESS.md in
-# Eugene3dotdev/z3store (TEO-1342).
+# See packaging/homebrew-core/READINESS.md in Eugene3dotdev/z3store for
+# the license, compiler and notability requirements.
 # Kept outside the tap's top-level Formula/ so Homebrew does not load it as
 # a tap formula. `brew style` still checks it as a formula.
 class Z3store < Formula
@@ -10,10 +8,8 @@ class Z3store < Formula
   homepage "https://github.com/Eugene3dotdev/z3store"
   url "https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v0.3.1.tar.gz"
   sha256 "4e612fb24f0d1b10e9904a360e3163d7a0f46af5d5837fe351149405d36293aa"
-  # BLOCKER for homebrew/core: license is unverified because the pinned v0.3.1
-  # archive has no LICENSE file (README.md:80-82 links to a missing ./LICENSE;
-  # TEO-809). Omitted here instead of declaring an unsubstantiated license;
-  # homebrew/core rejects formulae without a verified SPDX `license` stanza.
+  # The v0.3.1 archive lacks the LICENSE file linked from its README.
+  # Core requires a verified SPDX license before submission.
   head "https://github.com/Eugene3dotdev/z3store.git", branch: "main"
 
   # Core prefers the current `zig`. z3store pins Zig 0.16, so this needs

@@ -10,11 +10,31 @@ let nu_dir = ($nu_bin | path dirname)
 let stub_root = (mktemp -d -p $repo_root ".bump-test-stubs.XXXXXXXX")
 let stub_bin = ($stub_root | path join "bin")
 
+const commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const other = "1111111111111111111111111111111111111111"
+const existing_ref = '[{"ref":"refs/heads/bump-z3store-0.4.0","object":{"type":"commit","sha":"1111111111111111111111111111111111111111"}}]'
+
+# Two blocks exercise the real gzip and git get-tar-commit-id readers. Git
+# records a global PAX header (type g at offset 156) with a commit comment.
+def archive [sha: string] {
+  let header = ("g" | fill --alignment right --width 157 | fill --width 512)
+  ($header + $"52 comment=($sha)\n") | fill --width 1024 | ^gzip -n -c
+}
+
+def expected-bump [version: string] {
+  let url = $"https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v($version).tar.gz"
+  let digest = (archive $commit | hash sha256)
+  $"brew bump-formula-pr --no-browse --no-fork --url ($url) --sha256 ($digest) eugene3dotdev/tap/z3store"
+}
+
 def make-stubs [] {
   mkdir $stub_bin
 
   let brew_stub = ($stub_bin | path join "brew")
   let gh_stub = ($stub_bin | path join "gh")
+  let curl_stub = ($stub_bin | path join "curl")
+  archive $commit | save ($stub_root | path join "release.gz")
+  archive $other | save ($stub_root | path join "moved.gz")
 
   let preamble = '#!/usr/bin/env nu
 def respond [lookup: string, payload: string] {
@@ -50,7 +70,7 @@ def --wrapped main [...args] {
       respond "info" ({ formulae: [{ versions: { stable: $v } }] } | to json --raw)
     }
     "bump-formula-pr" => {
-      print "https://github.com/Eugene3dotdev/homebrew-tap/pull/999"
+      respond "bump" "stubbed bump"
     }
     _ => {
       print -e $"unexpected brew subcommand: ($sub)"
@@ -81,15 +101,32 @@ def --wrapped main [...args] {
       }
     }
     "api" => {
-      if ($args | any { |a| $a == "DELETE" }) {
-        let code = ($env.STUB_DELETE_REF_EXIT? | default "0" | into int)
-        if $code != 0 {
-          print -e "stubbed gh api DELETE failure"
-          exit $code
+      let path = $args.1
+      if $path =~ "^repos/Eugene3dotdev/z3store/releases/tags/" {
+        let release = {
+          tag_name: ($path | path basename)
+          target_commitish: "main"
+          draft: false
+          prerelease: false
+          published_at: "2026-12-01T00:00:00Z"
         }
+        respond "release" ($release | to json --raw)
+      } else if $path =~ "^repos/Eugene3dotdev/z3store/commits/refs/tags/" {
+        respond "tag" ({sha: $env.STUB_TAG_COMMIT} | to json --raw)
+      } else if $path =~ "/git/matching-refs/heads/" {
+        respond "refs" $env.STUB_MATCHING_REFS_JSON
       } else {
-        respond "refs" ($env.STUB_MATCHING_REFS_JSON? | default "[]")
+        print -e $"unexpected gh api call: ($args)"
+        exit 2
       }
+    }
+    "release" => {
+      "fixture" | save (($args | last) | path join "SHA256SUMS")
+      respond "download" "downloaded"
+    }
+    "attestation" => {
+      if not ($args.2 | path exists) { exit 2 }
+      respond "proof" "verified"
     }
     _ => {
       print -e $"unexpected gh subcommand: ($sub)"
@@ -99,21 +136,33 @@ def --wrapped main [...args] {
 }
 '
 
-  for path in [$brew_stub $gh_stub] {
+  let curl_src = '#!/usr/bin/env nu
+def --wrapped main [...args] {
+  let record = {cmd: "curl", args: $args}
+  $"($record | to json --raw)\n" | save --append $env.STUB_LOG
+  open --raw $env.STUB_ARCHIVE | ^cat
+  exit ($env.STUB_CURL_EXIT | into int)
+}
+'
+
+  for path in [$brew_stub $gh_stub $curl_stub] {
     if ($path | path type) != null { error make { msg: $"stub path already exists: ($path)" } }
   }
   $brew_src | save $brew_stub
   $gh_src | save $gh_stub
-  ^chmod +x $brew_stub $gh_stub
+  $curl_src | save $curl_stub
+  ^chmod +x $brew_stub $gh_stub $curl_stub
 }
 
 def run-case [
   name: string
   extra_env: record
+  argv: list = []
+  --workflow
 ] {
   let log_file = ($stub_root | path join $"($name).jsonl")
   if ($log_file | path exists) {
-    rm -f $log_file
+    ^rm -f -- $log_file
   }
 
   let base_env = {
@@ -125,7 +174,10 @@ def run-case [
     STUB_OPEN_PR_TITLE_JSON: "[]"
     STUB_MATCHING_REFS_JSON: "[]"
     STUB_FAULT: '{"lookups":[]}'
-    STUB_DELETE_REF_EXIT: "0"
+    STUB_TAG_COMMIT: $commit
+    STUB_ARCHIVE: ($stub_root | path join "release.gz")
+    STUB_CURL_EXIT: "0"
+    TMPDIR: $stub_root
     GITHUB_REPOSITORY: "Eugene3dotdev/homebrew-tap"
     GITHUB_EVENT_NAME: "repository_dispatch"
     HOMEBREW_TAP_BUMP_TOKEN: "stub-bump-token"
@@ -133,12 +185,21 @@ def run-case [
     GH_TOKEN: "stale-gh-token"
     DISPATCH_TAG: ""
     DISPATCH_VERSION: ""
+    DISPATCH_COMMIT: $commit
     INPUT_TAG: ""
+    INPUT_COMMIT: $commit
+    DRY_RUN: "false"
   }
   let merged = ($base_env | merge $extra_env)
 
   let res = (with-env $merged {
-    do { ^$nu_bin $bump_script } | complete
+    if $workflow {
+      let command = (open $workflow_path | get jobs.bump.steps | where name == "Bump formula" | first | get run)
+      cd $repo_root
+      ^$nu_bin -c $command | complete
+    } else {
+      ^$nu_bin $bump_script ...$argv | complete
+    }
   })
 
   let calls = if ($log_file | path exists) {
@@ -179,7 +240,7 @@ def check-failed-read [name: string, fault: record] {
   let calls = (call-summary $result.calls)
   assert-true ($result.exit_code != 0) $"($name) must fail closed, got: ($calls)"
   assert-true (not ($calls | any { |c| $c =~ 'DELETE|bump-formula-pr' })) $"($name) attempted a write: ($calls)"
-  let expected = {livecheck: 1, info: 1, head: 2, title: 3, refs: 4}
+  let expected = {livecheck: 1, info: 1, release: 2, tag: 3, head: 4, title: 5, refs: 6}
   assert-true (($calls | length) == ($expected | get $first)) $"($name) must stop at ($first): ($calls)"
   if $fault.code != 0 {
     assert-true ($result.stderr | str contains "failed with exit code 1") $"($name) must check status first: ($result.stderr)"
@@ -195,6 +256,8 @@ def test-read-failures [] {
   check-failed-read "strict-json" {lookups: [head], code: 0, stdout: "[] # comment"}
 
   let invalid_fields = {
+    release: '{"tag_name":"v0.4.0","draft":false,"prerelease":false,"published_at":null}'
+    tag: '{"sha":"abc"}'
     head: '[{"number":false}]'
     title: '[{"number":42},{}]'
     refs: '[{"ref":"refs/heads/bump-z3store-0.4.0"},{"ref":null}]'
@@ -208,7 +271,7 @@ def test-read-failures [] {
       empty: ""
       malformed: "["
       null_value: "null"
-      wrong_shape: (if $lookup == "info" { "[]" } else { "{}" })
+      wrong_shape: (if $lookup in [info release tag] { "[]" } else { "{}" })
       bad_fields: ($invalid_fields | get $lookup)
     }
     for item in ($bad_payloads | transpose kind payload) {
@@ -249,7 +312,7 @@ def test-stable-tags [] {
       let calls = (call-summary $result.calls)
       if $tag in $valid {
         assert-true ($result.exit_code == 0) $"($name) should succeed: ($result.stderr)"
-        let bump = $"brew bump-formula-pr --no-browse --no-fork --version ($version) eugene3dotdev/tap/z3store"
+        let bump = (expected-bump $version)
         assert-true (($calls | last) == $bump) $"($name) wrong bump: ($calls)"
       } else {
         assert-true ($result.exit_code != 0) $"($name) should fail: ($calls)"
@@ -273,9 +336,116 @@ def test-stable-tags [] {
     })
     let calls = (call-summary $result.calls)
     assert-true ($result.exit_code == 0) $"version comparison failed: ($result.stderr)"
-    assert-true (($calls | last) | str contains $"--version ($pair.latest) ") $"expected a bump: ($calls)"
+    assert-true (($calls | last) == (expected-bump $pair.latest)) $"expected a bump: ($calls)"
     print $"PASS: ($pair.latest) is newer than ($pair.current)"
   }
+}
+
+def assert-stopped [result: record] {
+  let calls = (call-summary $result.calls)
+  assert-true ($result.exit_code != 0) $"($result.name) must fail closed: ($calls)"
+  assert-true (not ($calls | any {|c| $c =~ 'DELETE|POST|PUT|PATCH|bump-formula-pr' })) $"($result.name) attempted a write: ($calls)"
+}
+
+def test-publication [] {
+  let dispatch = {DISPATCH_TAG: "v0.4.0", DISPATCH_VERSION: "0.4.0"}
+  let manual = {GITHUB_EVENT_NAME: "workflow_dispatch", INPUT_TAG: "v0.4.0"}
+  let schedule = {GITHUB_EVENT_NAME: "schedule"}
+  for item in [
+    [name input];
+    [missing-dispatch-commit ($dispatch | merge {DISPATCH_COMMIT: ""})]
+    [short-dispatch-commit ($dispatch | merge {DISPATCH_COMMIT: "aaaaaaa"})]
+    [wrong-dispatch-commit ($dispatch | merge {DISPATCH_COMMIT: $other})]
+    [missing-manual-commit ($manual | merge {INPUT_COMMIT: ""})]
+    [wrong-manual-commit ($manual | merge {INPUT_COMMIT: $other})]
+    [moved-archive ($dispatch | merge {STUB_ARCHIVE: ($stub_root | path join "moved.gz")})]
+    [bad-gzip ($dispatch | merge {STUB_ARCHIVE: $workflow_path})]
+    [failed-source-download ($dispatch | merge {STUB_CURL_EXIT: "22"})]
+  ] {
+    let result = (run-case $item.name $item.input)
+    assert-stopped $result
+    print $"PASS: ($item.name) rejected without writes"
+  }
+
+  for failure in [release download proof] {
+    let fault = {lookups: [$failure], code: 1}
+    let name = if $failure == "release" { "unpublished-stable-tag" } else { $"failed-($failure)" }
+    let result = (run-case $name ($schedule | merge {STUB_FAULT: ($fault | to json --raw)}))
+    assert-stopped $result
+    print $"PASS: ($name) stops scheduled bump"
+  }
+
+  let published = {tag_name: "v0.4.0", published_at: "2026-12-01T00:00:00Z", draft: false, prerelease: false}
+  for change in [{draft: true} {prerelease: true} {tag_name: "v0.4.1"} {target_commitish: $other}] {
+    let name = $"bad-release-($change | columns | first)"
+    let fault = {lookups: [release], code: 0, stdout: ($published | merge $change | to json --raw)}
+    let result = (run-case $name ($schedule | merge {STUB_FAULT: ($fault | to json --raw)}))
+    assert-stopped $result
+    print $"PASS: ($name) rejected"
+  }
+
+  let result = (run-case "published-stable-tag" $schedule)
+  let calls = (call-summary $result.calls)
+  assert-true ($result.exit_code == 0) $"published release should bump: ($result.stderr)"
+  assert-true ("gh api repos/Eugene3dotdev/z3store/releases/tags/v0.4.0" in $calls) "must check Release publication"
+  assert-true ("gh api repos/Eugene3dotdev/z3store/commits/refs/tags/v0.4.0" in $calls) "must peel the release tag"
+  let proof = ($calls | where {|c| $c | str starts-with "gh attestation verify "} | first)
+  assert-true ($proof | str ends-with $"--signer-workflow Eugene3dotdev/z3store/.github/workflows/release.yml --source-ref refs/tags/v0.4.0 --source-digest ($commit)") "attestation must bind signer, tag and commit"
+  assert-true (($calls | last) == (expected-bump "0.4.0")) "published bump must use verified digest"
+  let downloads = ($result.calls | where cmd == "curl" | each {|c| $c.args | last})
+  assert-true ($downloads == ["https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v0.4.0.tar.gz"]) "must fetch the formula archive exactly once"
+  assert-true (glob ($stub_root | path join "z3store-release.*") | is-empty) "release proof left scratch directories"
+  print "PASS: published-stable-tag bumps only after verification"
+}
+
+def test-retries [] {
+  let dispatch = {DISPATCH_TAG: "v0.4.0", DISPATCH_VERSION: "0.4.0"}
+  let collision = ($dispatch | merge {STUB_MATCHING_REFS_JSON: $existing_ref})
+  let foreign = (run-case "foreign-commits" $collision)
+  assert-stopped $foreign
+  assert-true ($foreign.stderr | str contains $other) "must preserve foreign commits even when bump would succeed"
+  print "PASS: matching branch with foreign commits remains untouched"
+
+  for mode in [direct workflow] {
+    let name = $"manual-dry-run-($mode)"
+    let input = ($collision | merge {GITHUB_EVENT_NAME: "workflow_dispatch", INPUT_TAG: "v0.4.0", DRY_RUN: "true"})
+    let result = if $mode == "direct" {
+      run-case $name ($input | merge {DRY_RUN: "false"}) ["--dry-run"]
+    } else {
+      run-case $name $input --workflow
+    }
+    let calls = (call-summary $result.calls)
+    assert-true ($result.exit_code == 0) $"($name) failed: ($result.stderr)"
+    assert-true (not ($calls | any {|c| $c =~ 'DELETE|POST|PUT|PATCH' })) $"($name) must not write: ($calls)"
+    let bumps = ($calls | where {|c| $c | str starts-with "brew bump-formula-pr "})
+    let expected = (expected-bump "0.4.0" | str replace "--url" "--dry-run --url")
+    assert-true ($bumps == [$expected]) $"($name) must preview exactly once: ($calls)"
+    print $"PASS: ($name) performs zero writes"
+  }
+
+  for arg in ["--dry-rnu" "unexpected"] {
+    let result = (run-case $"unsupported-($arg)" $dispatch [$arg])
+    assert-stopped $result
+    assert-true ($result.calls | is-empty) $"unexpected argument ($arg) must fail before any calls"
+    print $"PASS: argument ($arg) rejected before work"
+  }
+
+  let hit = {number: 111, title: "z3store 0.4.0", headRefName: "notes", baseRefName: "main"}
+  for change in [{title: "z3store 0.4.0 compatibility notes"} {baseRefName: "dev"}] {
+    let name = if ($change.title? != null) { "misleading-title" } else { "wrong-base" }
+    let input = ($dispatch | merge {STUB_OPEN_PR_TITLE_JSON: ([($hit | merge $change)] | to json --raw)})
+    let result = (run-case $name $input)
+    let calls = (call-summary $result.calls)
+    assert-true ($result.exit_code == 0) $"($name) should bump: ($result.stderr)"
+    let search = ($calls | where {|c| $c | str contains "--search"} | first)
+    assert-true ($search | str contains "--json number,title,baseRefName,headRefName") "must fetch PR details"
+    assert-true (($calls | last) == (expected-bump "0.4.0")) $"($name) suppressed a valid bump"
+    print $"PASS: ($name) does not suppress a valid bump"
+  }
+
+  let failure = (run-case "bump-failure" ($dispatch | merge {STUB_FAULT: '{"lookups":["bump"],"code":37}'}))
+  assert-true ($failure.exit_code == 37) $"bump exit code lost: ($failure.exit_code)"
+  print "PASS: Homebrew failure reaches the caller"
 }
 
 def run-all [] {
@@ -319,8 +489,8 @@ def run-all [] {
   assert-true ($r4.exit_code == 0) $"dispatch-both-matching must succeed, stderr: ($r4.stderr)"
   let s4 = (call-summary $r4.calls)
   assert-true (not ($s4 | any { |c| $c | str contains "livecheck" })) $"dispatch must not call livecheck: ($s4)"
-  assert-true (($s4 | last) == "brew bump-formula-pr --no-browse --no-fork --version 0.4.0 eugene3dotdev/tap/z3store") $"expected bump call last, got: ($s4)"
-  assert-true ($r4.calls | all { |c| $c.token == "stub-bump-token" }) $"all calls must use HOMEBREW_TAP_BUMP_TOKEN, got: ($r4.calls)"
+  assert-true (($s4 | last) == (expected-bump "0.4.0")) $"expected bump call last, got: ($s4)"
+  assert-true ($r4.calls | where cmd != "curl" | all { |c| $c.token == "stub-bump-token" }) $"all calls must use HOMEBREW_TAP_BUMP_TOKEN, got: ($r4.calls)"
   print "PASS: repository_dispatch with matching tag and version bumps using dedicated token"
 
   # 5. repository_dispatch: both mismatched -> fail closed, no brew/gh
@@ -354,20 +524,17 @@ def run-all [] {
   assert-true (($r7.calls | length) == 0) "missing-bump-token must invoke no stubs"
   print "PASS: missing HOMEBREW_TAP_BUMP_TOKEN fails closed with actionable message"
 
-  # 8. Retry with leftover bump-z3store-0.4.0 branch and no open PR -> deletes ref before bumping
-  let r8 = (run-case "retry-orphaned-branch" {
+  # 8. Never delete or reuse a branch, even if a replacement would fail.
+  let r8 = (run-case "foreign-tip-failed-bump" {
     DISPATCH_TAG: "v0.4.0"
     DISPATCH_VERSION: "0.4.0"
-    STUB_MATCHING_REFS_JSON: '[{"ref":"refs/heads/bump-z3store-0.4.0"}]'
+    STUB_MATCHING_REFS_JSON: $existing_ref
+    STUB_FAULT: '{"lookups":["bump"],"code":37}'
   })
-  assert-true ($r8.exit_code == 0) $"retry-orphaned-branch must succeed, stderr: ($r8.stderr)"
-  let s8 = (call-summary $r8.calls)
-  let del_idx = ($s8 | enumerate | where { |e| $e.item == "gh api --method DELETE repos/Eugene3dotdev/homebrew-tap/git/refs/heads/bump-z3store-0.4.0" } | get -o 0.index)
-  let bump_idx = ($s8 | enumerate | where { |e| $e.item | str starts-with "brew bump-formula-pr" } | get -o 0.index)
-  assert-true ($del_idx != null) $"expected DELETE of orphaned ref, got: ($s8)"
-  assert-true ($bump_idx != null) $"expected bump-formula-pr call, got: ($s8)"
-  assert-true ($del_idx < $bump_idx) $"orphaned ref DELETE must precede bump-formula-pr, got: ($s8)"
-  print "PASS: retry deletes orphaned bump-z3store-<version> branch before bumping"
+  assert-stopped $r8
+  assert-true ($r8.stderr | str contains "refs/heads/bump-z3store-0.4.0") "missing preserved ref"
+  assert-true ($r8.stderr | str contains $other) "missing observed tip"
+  print "PASS: foreign-tip-failed-bump preserves the existing ref and reports its SHA"
 
   # 9. Prefix-similar branch is NOT deleted
   let r9 = (run-case "prefix-branch-preserved" {
@@ -385,7 +552,7 @@ def run-all [] {
   let r10 = (run-case "open-pr-by-head" {
     DISPATCH_TAG: "v0.4.0"
     DISPATCH_VERSION: "0.4.0"
-    STUB_OPEN_PR_HEAD_JSON: '[{"number":42}]'
+    STUB_OPEN_PR_HEAD_JSON: '[{"number":42,"title":"Edited title","baseRefName":"main","headRefName":"bump-z3store-0.4.0"}]'
     STUB_MATCHING_REFS_JSON: '[{"ref":"refs/heads/bump-z3store-0.4.0"}]'
   })
   assert-true ($r10.exit_code == 0) $"open-pr-by-head must exit 0, stderr: ($r10.stderr)"
@@ -398,7 +565,7 @@ def run-all [] {
   let r11t = (run-case "open-pr-by-title" {
     DISPATCH_TAG: "v0.4.0"
     DISPATCH_VERSION: "0.4.0"
-    STUB_OPEN_PR_TITLE_JSON: '[{"number":43}]'
+    STUB_OPEN_PR_TITLE_JSON: '[{"number":43,"title":"z3store 0.4.0","baseRefName":"main","headRefName":"release"}]'
     STUB_MATCHING_REFS_JSON: '[{"ref":"refs/heads/bump-z3store-0.4.0"}]'
   })
   assert-true ($r11t.exit_code == 0) $"open-pr-by-title must exit 0, stderr: ($r11t.stderr)"
@@ -418,17 +585,15 @@ def run-all [] {
   assert-true (not ($s11 | any { |c| $c | str contains "bump-formula-pr" })) $"must not bump after gh api failure: ($s11)"
   print "PASS: gh api matching-refs error fails closed without bumping"
 
-  # 13. gh api DELETE error on orphaned branch -> fails closed, does not bump
-  let r11d = (run-case "delete-ref-error" {
+  # 13. Missing metadata is never permission to replace a branch.
+  let unknown = (run-case "unknown-ref-tip" {
     DISPATCH_TAG: "v0.4.0"
     DISPATCH_VERSION: "0.4.0"
     STUB_MATCHING_REFS_JSON: '[{"ref":"refs/heads/bump-z3store-0.4.0"}]'
-    STUB_DELETE_REF_EXIT: "1"
   })
-  assert-true ($r11d.exit_code != 0) "delete-ref-error must fail closed"
-  let s11d = (call-summary $r11d.calls)
-  assert-true (not ($s11d | any { |c| $c | str contains "bump-formula-pr" })) $"must not bump after gh api DELETE failure: ($s11d)"
-  print "PASS: gh api DELETE error on orphaned branch fails closed without bumping"
+  assert-stopped $unknown
+  assert-true ($unknown.stderr | str contains "preserving existing") "ref with missing metadata must be preserved"
+  print "PASS: missing branch tip stops the bump"
 
   # 14. workflow_dispatch with explicit tag bumps without calling livecheck
   let r12e = (run-case "workflow-dispatch-explicit-tag" {
@@ -481,6 +646,11 @@ def run-all [] {
   assert-true (($bump_step.env.HOMEBREW_TAP_BUMP_TOKEN? | default "") == '${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}') "Bump formula step must pass HOMEBREW_TAP_BUMP_TOKEN secret"
   assert-true (($bump_step.env.DISPATCH_TAG? | default "") == '${{ github.event.client_payload.tag }}') "Bump formula step must pass DISPATCH_TAG"
   assert-true (($bump_step.env.DISPATCH_VERSION? | default "") == '${{ github.event.client_payload.version }}') "Bump formula step must pass DISPATCH_VERSION"
+  assert-true ($bump_step.env.DISPATCH_COMMIT == '${{ github.event.client_payload.commit }}') "forward the published commit"
+  assert-true ($bump_step.env.INPUT_COMMIT == '${{ inputs.commit }}') "forward the manual commit"
+  assert-true ($bump_step.env.DRY_RUN == '${{ inputs.dry_run }}') "forward the manual dry run"
+  assert-true $wf.on.workflow_dispatch.inputs.commit.required "manual dispatch requires the published commit"
+  assert-true ($wf.on.workflow_dispatch.inputs.dry_run.type == "boolean") "dry_run must be boolean"
   for step in ($job.steps | where { |s| ($s.uses? | default "") | is-not-empty }) {
     assert-true ($step.uses =~ '@[0-9a-f]{40}$') $"action must be pinned to 40-hex SHA: ($step.uses)"
   }
@@ -548,17 +718,19 @@ def run-all [] {
   assert-true (($r21.calls | length) == 0) "missing-bump-token-all-empty must invoke no stubs"
   print "PASS: missing secret with empty step env vars fails closed with actionable message"
 
+  test-publication
+  test-retries
   test-read-failures
   test-stable-tags
 }
 
 try {
   run-all
-  rm -rf $stub_root
-  print "ALL 70 TESTS PASSED"
+  ^rm -rf -- $stub_root
+  print "ALL 106 TESTS PASSED"
 } catch { |err|
   if ($stub_root | path exists) {
-    rm -rf $stub_root
+    ^rm -rf -- $stub_root
   }
   error make { msg: $err.msg }
 }

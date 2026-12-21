@@ -1,9 +1,9 @@
-# Opens a version-bump PR for Formula/z3store.rb (TEO-1342).
+# Opens a version-bump PR for Formula/z3store.rb.
 #
 # Triggers:
-#   repository_dispatch z3store-release-published  {tag, version}  sent by
+#   repository_dispatch z3store-release-published  {tag, version, commit} sent by
 #     Eugene3dotdev/z3store .github/workflows/release.yml after a release
-#   workflow_dispatch  tag input (blank = ask livecheck)
+#   workflow_dispatch  published commit, optional tag and dry run
 #   schedule           weekly livecheck fallback for a missed dispatch
 #
 # Authentication and repository assumptions:
@@ -16,17 +16,15 @@
 #   - Remaining repo-setting assumptions:
 #     1. `HOMEBREW_TAP_BUMP_TOKEN` is configured, unexpired, and granted
 #        `Contents: write` and `Pull requests: write` on this repository.
-#     2. Branch rulesets allow the token actor to create and delete
-#        `bump-z3store-*` branches (for orphaned-branch retry cleanup) and to
-#        open pull requests targeting `main`.
+#     2. Branch rulesets allow creating `bump-z3store-*` branches and opening
+#        pull requests targeting `main`. Existing branches are preserved.
 #     3. Upstream Eugene3dotdev/z3store has `HOMEBREW_TAP_DISPATCH_TOKEN`
 #        configured to send `repository_dispatch` events to this repository.
 #     4. Pull requests opened with a PAT or App token can trigger `pull_request`
 #        workflows on this tap if any are added later.
 #
-# Steps run in Nu (installed by jdx/mise-action); brew needs no bash step of
-# its own. The formula fetches a tag archive, so the bump uses
-# `--version`: brew rewrites the URL and recomputes sha256 itself.
+# The token must also be able to read public z3store Releases and attestations.
+# The script checks the archive commit before giving Homebrew its URL and digest.
 name: bump z3store
 
 on:
@@ -38,6 +36,14 @@ on:
         description: "Release tag (vX.Y.Z); blank asks livecheck"
         required: false
         type: string
+      commit:
+        description: "Full commit SHA at publication of the stable release"
+        required: true
+        type: string
+      dry_run:
+        description: "Preview the bump without pushing or opening a pull request"
+        type: boolean
+        default: false
   schedule:
     - cron: "17 6 * * 1"
 
@@ -90,5 +96,10 @@ jobs:
           HOMEBREW_GIT_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
           DISPATCH_TAG: ${{ github.event.client_payload.tag }}
           DISPATCH_VERSION: ${{ github.event.client_payload.version }}
+          DISPATCH_COMMIT: ${{ github.event.client_payload.commit }}
           INPUT_TAG: ${{ inputs.tag }}
-        run: ^nu scripts/bump-z3store.nu
+          INPUT_COMMIT: ${{ inputs.commit }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          let flags = if $env.DRY_RUN == "true" { ["--dry-run"] } else { [] }
+          ^nu scripts/bump-z3store.nu ...$flags
