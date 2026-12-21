@@ -30,20 +30,26 @@ def failure-message [source: string, result: record] {
 def safe-output [secrets: list] {
   let output = $in
   if ($output | describe) != "string" { return "[redacted]" }
-  let prefixes = ($secrets | compact | where {|s| $s != "" } | each {|s| $s | str substring -g 0..<5 })
+  # Match GitHub schemes separately so the prefix comes from the token body.
+  # The first five letters of github_pat_ also occur in every github.com URL.
+  let scheme = '(?i)(?:github_pat_|gh[pousr]_)'
+  let prefixes = ($secrets | compact | each {|s|
+    $s | str trim | str replace --regex ('^' + $scheme) "" | str substring -g 0..<5
+  } | where {|p| $p != "" })
   mut safe = ""
   for line in ($output | ansi strip | lines) {
     let decoded = try { $line | url decode } catch { null }
     let sensitive = ($decoded == null or $decoded =~ '(?i)authorization\s*:' or
+      $line =~ $scheme or $decoded =~ $scheme or
       ($prefixes | any {|p| ($line | str contains $p) or ($decoded | str contains $p) }))
     if $sensitive {
       $safe += " [redacted]"
       break
     }
     $safe += $" ($line)"
-    if ($safe | str length) > 512 { break }
+    if ($safe | str length -g) > 512 { break }
   }
-  $safe | str replace --all --regex '[\p{C}\s]+' " " | str trim | str substring 0..<512
+  $safe | str replace --all --regex '[\p{C}\s]+' " " | str trim | str substring -g 0..<512
 }
 
 # Nu 0.108 can pass stdout down a pipeline even when the command failed.

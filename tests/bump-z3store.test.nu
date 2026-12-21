@@ -445,7 +445,7 @@ def test-command-output [] {
   assert-true ($fallback.exit_code == 37 and ($fallback.stderr | str trim) == "brew bump-formula-pr failed with exit code 37 [redacted]") "header mistaken for failure reason"
   print "PASS: an ambiguous failure suppresses the entire folded header"
 
-  for detail in [$padding "stub-bump-token" "%73tub%2Dbump%2Dtoken" "stub-bump-" $auth] {
+  for detail in [$padding "stub-bump-token" "%73tub%2Dbump%2Dtoken" "stub-bump-" "stub-" $auth] {
     let fault = {lookups: [bump], code: 0, stdout: $"Created pull request\n($detail)", stderr: "stale-gh-token"}
     let result = (run-case "bump-output" ($manual | merge {STUB_FAULT: ($fault | to json --raw)}) --workflow)
     assert-true ($result.exit_code == 0 and $result.stderr == "") "unexpected bump failure"
@@ -454,6 +454,69 @@ def test-command-output [] {
     assert-true ($message !~ 'stub[-%]|%73|sample-value|space-part|tab-part') "sensitive success output"
   }
   print "PASS: Homebrew success output stays useful, sanitized and bounded"
+}
+
+def test-github-output [] {
+  let pr = "https://github.com/Eugene3dotdev/homebrew-tap/pull/99"
+  let url = "https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v0.4.0.tar.gz"
+  let old = ($url | str replace "v0.4.0" "v0.3.1")
+  let diff = $'==> replace "($old)" with "($url)"'
+  let dispatch = {DISPATCH_TAG: "v0.4.0", DISPATCH_VERSION: "0.4.0"}
+  let manual = {GITHUB_EVENT_NAME: "workflow_dispatch", INPUT_TAG: "v0.4.0", DRY_RUN: "true"}
+
+  for item in [
+    {scheme: "github_pat_", body: ("11ABCDEF0123456789ABCD_" + ("Z" | fill -c "Z" -w 59))}
+    {scheme: "ghs_", body: ("88ZYXWVU" + ("K" | fill -c "K" -w 28))}
+  ] {
+    let token = ($item.scheme + $item.body)
+    let auth = {HOMEBREW_TAP_BUMP_TOKEN: $token}
+    for mode in [
+      {name: "normal", event: $dispatch, output: $"github-actions[bot] created ($pr)"}
+      {name: "preview", event: $manual, output: $diff}
+    ] {
+      let fault = {lookups: [bump], code: 0, stdout: $mode.output}
+      let input = ($auth | merge $mode.event | merge {STUB_FAULT: ($fault | to json --raw)})
+      let result = (run-case $mode.name $input --workflow)
+      let args = ($result.calls | last | get args)
+      assert-true (("--dry-run" in $args) == ($mode.name == "preview")) "wrong bump mode"
+      assert-true ($result.exit_code == 0 and $result.stderr == "" and ($result.stdout | str trim) == $mode.output) $"($mode.name) lost GitHub URL"
+    }
+
+    let fault = {lookups: [archive], code: 22, stderr: "curl: (22) The requested URL returned error: 404"}
+    let input = ($auth | merge $dispatch | merge {STUB_FAULT: ($fault | to json --raw)})
+    let result = (run-case "archive-404" $input --workflow)
+    assert-stopped $result
+    let expected = $"fetch ($url) failed with exit code 22 returned error: 404 [redacted]"
+    assert-true ($result.exit_code == 1 and ($result.stderr | str trim) == $expected) "lost archive diagnostic"
+    print $"PASS: ($item.scheme) preserves bump URLs, previews and archive errors"
+
+    let encoded = ($token | encode hex | str replace -ar '..' '%$0')
+    let prefix = ($item.body | str substring -g 0..<5)
+    for detail in [
+      $token $item.scheme ($item.scheme + ($prefix | str substring 0..<4)) $prefix $encoded
+      ($prefix | encode hex | str replace -ar '..' '%$0')
+      $"Authorization: Bearer\r\n\t($token)"
+    ] {
+      let fault = {lookups: [bump], code: 0, stdout: $"Created PR\n($detail)\nEND"}
+      let input = ($auth | merge $dispatch | merge {STUB_FAULT: ($fault | to json --raw)})
+      let result = (run-case "redact-github" $input --workflow)
+      assert-true ($result.exit_code == 0 and $result.stderr == "") "unexpected bump failure"
+      assert-true (($result.stdout | str trim) == "Created PR [redacted]") "sensitive GitHub output"
+    }
+    print $"PASS: ($item.scheme) credentials and shortened bodies stay redacted"
+  }
+}
+
+def test-output-limit [] {
+  let padding = ("a" | fill -c "a" -w 511)
+  let fault = {lookups: [bump], code: 0, stdout: $"($padding)🍺 Created PR"}
+  let result = (run-case "unicode-limit" {
+    DISPATCH_TAG: "v0.4.0", DISPATCH_VERSION: "0.4.0"
+    STUB_FAULT: ($fault | to json --raw)
+  } --workflow)
+  assert-true ($result.exit_code == 0 and $result.stderr == "") "unexpected bump failure"
+  assert-true (($result.stdout | str trim) == $"($padding)🍺") "split or lost the 512th grapheme"
+  print "PASS: Homebrew output ends on a complete grapheme"
 }
 
 def test-publication [] {
@@ -859,6 +922,8 @@ def run-all [] {
   test-publication
   test-diagnostics
   test-command-output
+  test-github-output
+  test-output-limit
   test-retries
   test-read-failures
   test-stable-tags
