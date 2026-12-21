@@ -7,12 +7,50 @@ const commit_pattern = '\A[0-9a-f]{40}\z'
 const formula = "eugene3dotdev/tap/z3store"
 const stable_version = '\A(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\z'
 
+# A tool may already have shortened, encoded or folded a credential. Never
+# copy arbitrary failure text or failed stdout into a workflow diagnostic.
+def failure-message [source: string, result: record] {
+  let binary = ($result.stderr | describe) == "binary"
+  let detail = if $binary { $result.stderr | decode utf-8 } else { $result.stderr }
+  let reasons = [
+    'HTTP [45][0-9]{2}(?: forbidden)?' '503 Service Unavailable' 'returned error: [45][0-9]{2}'
+    'source digest mismatch' 'could not resolve host' 'connection timed out'
+  ]
+  # ansi strip removes tabs, which would hide a folded header's indentation.
+  let reason = ($detail | str replace --all "\t" " " | ansi strip
+    | str replace --all --regex '(?i)authorization[ \t]*:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*' ""
+    | parse --regex ('(?i)\b(?<reason>' + ($reasons | str join '|') + ')\b')
+    | get -o 0.reason | default "")
+  let label = if $binary { "[non-utf8 stderr]" } else { "" }
+  $"($source) failed with exit code ($result.exit_code) ($reason) ($label) [redacted]"
+}
+
+# Inspect the original and percent-decoded text before cutting it to size.
+# Stop at the first sensitive line, including any header continuations.
+def safe-output [secrets: list] {
+  let output = $in
+  if ($output | describe) != "string" { return "[redacted]" }
+  let prefixes = ($secrets | compact | where {|s| $s != "" } | each {|s| $s | str substring -g 0..<5 })
+  mut safe = ""
+  for line in ($output | ansi strip | lines) {
+    let decoded = try { $line | url decode } catch { null }
+    let sensitive = ($decoded == null or $decoded =~ '(?i)authorization\s*:' or
+      ($prefixes | any {|p| ($line | str contains $p) or ($decoded | str contains $p) }))
+    if $sensitive {
+      $safe += " [redacted]"
+      break
+    }
+    $safe += $" ($line)"
+    if ($safe | str length) > 512 { break }
+  }
+  $safe | str replace --all --regex '[\p{C}\s]+' " " | str trim | str substring 0..<512
+}
+
 # Nu 0.108 can pass stdout down a pipeline even when the command failed.
 def checked [source: string] {
   let result = $in
   if $result.exit_code != 0 {
-    let detail = if ($result.stderr | describe) == "string" { $result.stderr } else { "" }
-    error make { msg: $"($source) failed with exit code ($result.exit_code) ($detail)" }
+    error make { msg: (failure-message $source $result) }
   }
   $result.stdout
 }
@@ -265,21 +303,20 @@ def main [
   let secrets = [$bump_token $env.GH_TOKEN? $env.GITHUB_TOKEN? $env.HOMEBREW_GITHUB_API_TOKEN?]
   hide-env -i HOMEBREW_TAP_BUMP_TOKEN GH_TOKEN GITHUB_TOKEN HOMEBREW_GITHUB_API_TOKEN GH_HOST
   let tap_auth = {GH_TOKEN: $bump_token, HOMEBREW_GITHUB_API_TOKEN: $bump_token}
-  let source = try {
-    prepare-bump $tap_auth $dry_run
-  } catch {|err|
-    # Scrub before truncating so a cut through a credential cannot expose a prefix.
-    mut message = ($err.msg | ansi strip)
-    for secret in ($secrets | compact | where {|s| $s != "" }) {
-      $message = ($message | str replace --all $secret "[redacted]")
+  let bump = try {
+    let source = (prepare-bump $tap_auth $dry_run)
+    let flags = if $dry_run { ["--dry-run"] } else { [] }
+    with-env $tap_auth {
+      ^brew bump-formula-pr --no-browse --no-fork ...$flags --url $source.url --sha256 $source.digest $formula
+        | complete
     }
-    let safe = ($message
-      | str replace --all --regex '(?i)(authorization:\s*(?:bearer|basic|token)\s+)\S+' '$1[redacted]'
-      | str replace --all --regex '[\p{C}\s]+' " " | str trim | str substring 0..<512)
-    error make { msg: $safe }
+  } catch {|err|
+    print -e ($err.msg | safe-output $secrets)
+    exit 1
   }
-  let flags = if $dry_run { ["--dry-run"] } else { [] }
-  with-env $tap_auth {
-    ^brew bump-formula-pr --no-browse --no-fork ...$flags --url $source.url --sha256 $source.digest $formula
+  if $bump.exit_code != 0 {
+    print -e (failure-message "brew bump-formula-pr" $bump | safe-output $secrets)
+    exit $bump.exit_code
   }
+  $bump.stdout | safe-output $secrets
 }

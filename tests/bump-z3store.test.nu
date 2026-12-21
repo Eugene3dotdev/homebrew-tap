@@ -54,7 +54,12 @@ def respond [lookup: string, payload: string] {
   if $lookup in $fault.lookups {
     let stdout = ($fault.stdout? | default $payload)
     if $stdout != "" { print -n $stdout }
-    if $fault.code != 0 { print -e ($fault.stderr? | default $"stubbed ($lookup) failure") }
+    if $fault.non_utf8? == true {
+      print -e -n $fault.stderr
+      0x[ff] | ^cat out> /dev/stderr
+    } else if $fault.code != 0 or $fault.stderr? != null {
+      print -e ($fault.stderr? | default $"stubbed ($lookup) failure")
+    }
     exit $fault.code
   }
   print -n $payload
@@ -390,6 +395,65 @@ def test-diagnostics [] {
     assert-true ($message | str contains "[redacted]") "missing redaction"
     print $"PASS: ($item.lookup) surfaces bounded, sanitized stderr"
   }
+}
+
+def test-command-output [] {
+  let manual = {GITHUB_EVENT_NAME: "workflow_dispatch", INPUT_TAG: "v0.4.0"}
+  let padding = ("A" | fill --character "A" --width 700)
+  let diagnostic = $"HTTP 403 stub-bump-token stale-gh-token stale-setup-token stale-actions-token\nAuthorization: Bearer sample-value\n($padding) END-MARKER"
+  for preview in ["false" "true"] {
+    let name = $"bump-failure-preview-($preview)"
+    let fault = {lookups: [bump], code: 37, stdout: "stub-bump-token", stderr: $diagnostic}
+    let result = (run-case $name ($manual | merge {DRY_RUN: $preview, STUB_FAULT: ($fault | to json --raw)}) --workflow)
+    let args = ($result.calls | last | get args)
+    assert-true ($args.0 == "bump-formula-pr" and ("--dry-run" in $args) == ($preview == "true")) "wrong bump mode"
+    assert-true ($result.exit_code == 37 and $result.stdout == "") $"($name) must preserve status and suppress failed stdout"
+    let message = ($result.stderr | str trim)
+    assert-true (($message | str length) <= 512 and $message =~ 'exit code 37.*HTTP 403') $"($name) lost reason or limit"
+    assert-true ($message =~ '\[redacted\]' and $message !~ 'stub-|stale-|sample-value|END-MARKER') $"($name) leaked output"
+    print $"PASS: ($name) reports a bounded failure and exits 37"
+  }
+
+  for item in [
+    [name detail];
+    [literal "stub-bump-token"]
+    [encoded "stub%2Dbump%2dtoken"]
+    [folded "Authorization: Bearer sample-value\r\n space-part\r\n\ttab-part"]
+    [partial "stub-bump-"]
+    [short "stub-"]
+  ] {
+    let fault = {lookups: [pulls], code: 37, stderr: $"HTTP 403 ($item.detail)"}
+    let result = (run-case $item.name ($manual | merge {STUB_FAULT: ($fault | to json --raw)}) --workflow)
+    assert-stopped $result
+    assert-true ($result.stderr =~ 'exit code 37.*HTTP 403.*\[redacted\]') $"($item.name) lost reason or status"
+    assert-true ($result.stderr !~ 'stub[-%]|Authorization|sample-value|space-part|tab-part') $"($item.name) leaked material"
+    print $"PASS: ($item.name) credentials omitted"
+  }
+
+  for binary in [false true] {
+    let fault = {lookups: [pulls], code: 37, stderr: "HTTP 403 forbidden", non_utf8: $binary}
+    let result = (run-case $"binary-($binary)" ($manual | merge {STUB_FAULT: ($fault | to json --raw)}) --workflow)
+    assert-stopped $result
+    assert-true ($result.stderr =~ 'exit code 37.*HTTP 403 forbidden') "stderr must retain the HTTP reason"
+    assert-true (($result.stderr | str contains "[non-utf8 stderr]") == $binary) "incorrect binary stderr label"
+    print $"PASS: HTTP failure retained with binary stderr = ($binary)"
+  }
+
+  let auth = "Authorization: token sample-value\r\n space-part\r\n\ttab-part HTTP 401"
+  let fault = {lookups: [bump], code: 37, stderr: $auth}
+  let fallback = (run-case "unknown-failure" ($manual | merge {STUB_FAULT: ($fault | to json --raw)}))
+  assert-true ($fallback.exit_code == 37 and ($fallback.stderr | str trim) == "brew bump-formula-pr failed with exit code 37 [redacted]") "header mistaken for failure reason"
+  print "PASS: an ambiguous failure suppresses the entire folded header"
+
+  for detail in [$padding "stub-bump-token" "%73tub%2Dbump%2Dtoken" "stub-bump-" $auth] {
+    let fault = {lookups: [bump], code: 0, stdout: $"Created pull request\n($detail)", stderr: "stale-gh-token"}
+    let result = (run-case "bump-output" ($manual | merge {STUB_FAULT: ($fault | to json --raw)}) --workflow)
+    assert-true ($result.exit_code == 0 and $result.stderr == "") "unexpected bump failure"
+    let message = ($result.stdout | str trim)
+    assert-true (($message | str starts-with "Created pull request") and ($message | str length) <= 512) "lost or oversized success output"
+    assert-true ($message !~ 'stub[-%]|%73|sample-value|space-part|tab-part') "sensitive success output"
+  }
+  print "PASS: Homebrew success output stays useful, sanitized and bounded"
 }
 
 def test-publication [] {
@@ -794,6 +858,7 @@ def run-all [] {
 
   test-publication
   test-diagnostics
+  test-command-output
   test-retries
   test-read-failures
   test-stable-tags
