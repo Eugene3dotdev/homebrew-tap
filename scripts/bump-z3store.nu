@@ -415,6 +415,7 @@ def main [
   try {
     let source = (prepare-bump $tap_auth $dry_run)
     let flags = if $dry_run { ["--dry-run"] } else { [] }
+    # bump.yml updates only the tap. Refresh the separately pinned core draft at submission.
     let bump = (with-env $tap_auth {
       ^brew bump-formula-pr --no-browse --no-fork ...$flags --url $source.url --sha256 $source.digest $formula
         | complete

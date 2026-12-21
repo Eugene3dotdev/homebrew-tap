@@ -928,33 +928,95 @@ def test-retries [] {
   print "PASS: Homebrew failure reaches the caller"
 }
 
-def test-formulae [] {
-  let sources = (["Formula/z3store.rb" "drafts/homebrew-core/Formula/z3store.rb"] | each {|file|
-    let text = (open --raw ($repo_root | path join $file))
-    let urls = ($text | parse --regex '(?m)^\s*url "([^"]+)"$' | get capture0)
-    let hashes = ($text | parse --regex '(?m)^\s*sha256 "([^"]+)"$' | get capture0)
-    assert-true (($urls | length) == 1 and $urls.0 =~ '^https://github\.com/Eugene3dotdev/z3store/archive/refs/tags/v[0-9]+\.[0-9]+\.[0-9]+\.tar\.gz$') $"noncanonical release URL in ($file)"
-    assert-true (($hashes | length) == 1 and $hashes.0 =~ '^[0-9a-f]{64}$') $"invalid sha256 in ($file)"
+const tap_formula = "Formula/z3store.rb"
+const core_draft = "drafts/homebrew-core/Formula/z3store.rb"
+const gitstore = "Formula/gitstore.rb"
+
+def test-formulae [root?: path] {
+  let root = ($root | default $repo_root)
+  for file in [$tap_formula $core_draft $gitstore] {
+    let text = (open --raw ($root | path join $file))
+    let urls = ($text | lines | where $it =~ '^\s*url\b' and $it !~ '^\s*url :stable$')
+    let hashes = ($text | lines | where $it =~ '^\s*sha256\b')
+    assert-true (($urls | length) == 1 and $urls.0 =~ '^\s*url "https://github\.com/Eugene3dotdev/z3store/archive/refs/tags/v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\.tar\.gz"$') $"noncanonical release URL in ($file)"
+    assert-true (($hashes | length) == 1 and $hashes.0 =~ '^\s*sha256 "[0-9a-f]{64}"$') $"invalid sha256 in ($file)"
     assert-true ($text =~ '(?m)^\s*depends_on "zig@0\.16" => :build$') $"missing Zig pin in ($file)"
     assert-true ($text !~ '(?m)^\s*license\b') $"unverified license in ($file)"
-    {url: $urls.0, sha256: $hashes.0}
-  })
-  assert-true ($sources.0 == $sources.1) "tap and core draft must use the same release URL and sha256"
-  print "PASS: tap and core draft agree on source, Zig and license status"
 
-  let legacy = (open --raw ($repo_root | path join "Formula/gitstore.rb"))
-  assert-true ($legacy !~ '(?m)^\s*license\b') "unverified license in Formula/gitstore.rb"
+    let class = if $file == $gitstore { "Gitstore" } else { "Z3store" }
+    assert-true ($text =~ ('(?m)^class ' + $class + ' < Formula$') and $text =~ '(?m)^end$') $"invalid formula class in ($file)"
+    assert-true ($text =~ '(?m)^  def install\n    system "zig", "build",') $"missing Zig build in ($file)"
+    assert-true ($text =~ '(?m)^  test do$') $"missing formula test in ($file)"
+  }
+
+  let legacy = (open --raw ($root | path join $gitstore))
   assert-true ($legacy !~ '(?m)^\s*head\b') "gitstore must only install its stable release"
   assert-true ($legacy =~ '(?m)^\s*url "https://github\.com/Eugene3dotdev/z3store/archive/refs/tags/v0\.2\.2\.tar\.gz"$') "wrong gitstore archive"
   assert-true ($legacy =~ '(?m)^\s*sha256 "c33fc5a6ea001b2d2027aa5d5457702724b6e3164871d375d08f2e697509ba27"$') "wrong gitstore v0.2.2 sha256"
-  assert-true ($legacy =~ '(?m)^\s*depends_on "zig@0\.16" => :build$') "missing Zig pin in Formula/gitstore.rb"
   assert-true ($legacy !~ '(?i)eugot' and $legacy =~ 'brew install eugene3dotdev/tap/z3store') "stale gitstore rename"
   assert-true ($legacy =~ '(?m)^\s*homepage "https://github\.com/Eugene3dotdev/z3store"$') "wrong gitstore homepage"
-  print "PASS: gitstore points to the renamed tap"
+}
+
+def reject-formula [root: path, file: string, pattern: string, replacement: string, reason: string] {
+  let path = ($root | path join $file)
+  let valid = (open --raw $path)
+  $valid | str replace -r $pattern $replacement | save -f $path
+  let failure = (try { test-formulae $root; "" } catch {|err| $err.msg })
+  $valid | save -f $path
+  assert-true ($failure == $"ASSERTION FAILED: ($reason)") $"expected '($reason)', got '($failure)'"
+}
+
+def fixture-release [version: string, digest: string] {
+  $in
+    | str replace -r '(?m)^  url ".*"$' $'  url "https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v($version).tar.gz"'
+    | str replace -r '(?m)^  sha256 ".*"$' $'  sha256 "($digest)"'
+}
+
+def test-tap-only-bump [] {
+  let root = ($stub_root | path join "formulae")
+  let files = [$tap_formula $core_draft $gitstore]
+  let original = "4e612fb24f0d1b10e9904a360e3163d7a0f46af5d5837fe351149405d36293aa"
+  let upgrade = "556a5d656c66a508883c58f226e6790ab728dbcc36ece955e72dfae1f3ab76ea"
+  # Seed the historical pair even after the checked-in releases advance.
+  for file in $files {
+    let dest = ($root | path join $file)
+    mkdir ($dest | path dirname)
+    let text = (open --raw ($repo_root | path join $file))
+    if $file == $gitstore {
+      $text | save $dest
+    } else {
+      $text | fixture-release "0.3.1" $original | save $dest
+    }
+  }
+  test-formulae $root
+
+  let tap = ($root | path join $tap_formula)
+  let draft_path = ($root | path join $core_draft)
+  let draft = (open --raw $draft_path)
+  assert-true (($draft | str contains '/v0.3.1.tar.gz') and ($draft | str contains $original)) "expected draft v0.3.1"
+  let bumped = (open --raw $tap | fixture-release "0.4.0" $upgrade)
+  $bumped | save -f $tap
+  assert-true (($bumped | str contains '/v0.4.0.tar.gz') and ($bumped | str contains $upgrade)) "tap should advance to v0.4.0"
+  assert-true ((open --raw $draft_path) == $draft) "draft should stay at v0.3.1"
+  test-formulae $root
+  print "PASS: tap v0.4.0 and separately pinned core draft v0.3.1"
+
+  for file in $files {
+    reject-formula $root $file '/refs/tags/v[0-9.]+' '/refs/heads/main' $"noncanonical release URL in ($file)"
+    reject-formula $root $file 'sha256 "[0-9a-f]{64}"' 'sha256 "bad"' $"invalid sha256 in ($file)"
+    reject-formula $root $file '(?m)^  depends_on "zig@0\.16" => :build$' '' $"missing Zig pin in ($file)"
+    reject-formula $root $file '  def install' "  license \"MIT\"\n  def install" $"unverified license in ($file)"
+    print $"PASS: ($file) rejects non-tag sources, bad hashes, missing Zig pins and unverified licenses"
+  }
+  reject-formula $root $gitstore '  def install' "  head \"https://github.com/Eugene3dotdev/z3store.git\"\n  def install" "gitstore must only install its stable release"
+  print "PASS: deprecated gitstore rejects a development build"
 }
 
 def run-all [] {
   test-formulae
+  print "PASS: tap and core draft each have a stable source, Zig pin and no license declaration"
+  print "PASS: gitstore points to the renamed tap"
+  test-tap-only-bump
   make-stubs
 
   # 1. repository_dispatch: neither tag nor version -> fail closed, no brew/gh

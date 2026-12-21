@@ -1,4 +1,6 @@
 # Draft for a future Homebrew/homebrew-core submission. Not submitted.
+# This draft has its own release pin. bump.yml updates only the tap formula.
+# Refresh the URL and SHA-256 when submitting to Homebrew/homebrew-core.
 # See packaging/homebrew-core/READINESS.md in Eugene3dotdev/z3store for
 # the license, compiler and notability requirements.
 # Kept outside the tap's top-level Formula/ so Homebrew does not load it as
