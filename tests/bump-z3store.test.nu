@@ -10,6 +10,7 @@ let nu_dir = ($nu_bin | path dirname)
 let stub_root = (mktemp -d -p $repo_root ".bump-test-stubs.XXXXXXXX")
 let stub_bin = ($stub_root | path join "bin")
 
+const tap_formula = "Formula/z3store.rb"
 const commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 const other = "1111111111111111111111111111111111111111"
 const existing_ref = '[{"ref":"refs/heads/bump-z3store-0.4.0","object":{"type":"commit","sha":"1111111111111111111111111111111111111111"}}]'
@@ -330,11 +331,14 @@ def test-read-failures [] {
   }
 }
 
+def reject-livecheck-tag [pattern: string, tag: string] {
+  assert-true ($tag | parse --regex $pattern | is-empty) $"livecheck must reject ($tag)"
+}
+
 def test-stable-tags [] {
   # Exercise the formula's actual capture using regex syntax shared by Nu and Homebrew.
-  let pattern = (open --raw ($repo_root | path join "Formula" "z3store.rb")
-    | parse --regex '(?m)^\s*regex\(/(?<pattern>.+)/\)$'
-    | get 0.pattern)
+  let text = (open --raw ($repo_root | path join $tap_formula))
+  let pattern = (parse-formula $text | livecheck-regex)
   let valid = ["v0.4.0" "v1.0.0" "v10.20.30"]
   let invalid = [
     "v1.0" "v1.0.0.1" "v0.04.0" "V0.4.0" "v0.4.0-rc.1"
@@ -342,11 +346,11 @@ def test-stable-tags [] {
   ]
   for tag in ($valid | append $invalid) {
     let version = ($tag | str replace -r '^v' '')
-    let captured = ($tag | parse --regex $pattern)
     if $tag in $valid {
+      let captured = ($tag | parse --regex $pattern)
       assert-true (($captured | get -o 0.capture0) == $version) $"livecheck must capture ($version) from ($tag)"
     } else {
-      assert-true ($captured | is-empty) $"livecheck must reject ($tag)"
+      reject-livecheck-tag $pattern $tag
     }
 
     # Homebrew returns a bare version. Test an unexpected prefix in that field too.
@@ -374,6 +378,7 @@ def test-stable-tags [] {
     }
     print $"PASS: livecheck, schedule, release dispatch and manual input agree for ($tag)"
   }
+  test-livecheck-regex $text $pattern
 
   for pair in [
     { current: "0.9.9", latest: "0.10.0" }
@@ -928,7 +933,6 @@ def test-retries [] {
   print "PASS: Homebrew failure reaches the caller"
 }
 
-const tap_formula = "Formula/z3store.rb"
 const core_draft = "drafts/homebrew-core/Formula/z3store.rb"
 const gitstore = "Formula/gitstore.rb"
 const formula_blocks = ["def install" "livecheck do" "test do"]
@@ -972,8 +976,24 @@ def parse-formula [text: string] {
   {lines: $lines, active: $active}
 }
 
+# Count declarations before extracting the pattern so a malformed second
+# rule cannot disappear during parsing.
+def livecheck-regex [file: string = $tap_formula] {
+  let rules = ($in.active | where code =~ '^regex\b')
+  if $file != $tap_formula {
+    assert-true ($rules | is-empty) $"unexpected regex in ($file)"
+    return
+  }
+  assert-true ($rules | where scope != "livecheck do" | is-empty) "regex outside livecheck do"
+  assert-true (($rules | length) == 1) "expected one active livecheck regex"
+  let match = ($rules.0.code | str trim | parse --regex '^regex\(/(?<pattern>.+)/\)$')
+  assert-true ($match | is-not-empty) "invalid livecheck regex declaration"
+  $match.0.pattern
+}
+
 def check-formula [file: string, text: string] {
-  let active = (parse-formula $text | get active)
+  let formula = (parse-formula $text)
+  let active = $formula.active
   let class = if $file == $gitstore { "Gitstore" } else { "Z3store" }
   assert-true ($active.0.code == $"class ($class) < Formula") $"invalid formula class in ($file)"
   let blocks = ($active | where code in $formula_blocks | get code | sort)
@@ -985,6 +1005,7 @@ def check-formula [file: string, text: string] {
   let stable = ($active | where code == "url :stable" | get scope)
   let allowed = if $file == $tap_formula { ["livecheck do"] } else { [] }
   assert-true ($stable == $allowed) $"invalid livecheck URL in ($file)"
+  $formula | livecheck-regex $file | ignore
   let urls = ($active | where code =~ '^url\b' and code != "url :stable")
   let hashes = ($active | where code =~ '^sha256\b')
   assert-true (($urls | length) == 1 and $urls.0.scope == "class" and $urls.0.code =~ '^url "https://github\.com/Eugene3dotdev/z3store/archive/refs/tags/v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\.tar\.gz"$') $"noncanonical release URL in ($file)"
@@ -1027,6 +1048,44 @@ def reject-formula [file: string, pattern: string, change: closure, reason: stri
   assert-true ($invalid != ($valid | str replace -a "\r\n" "\n")) $"unchanged ($pattern) in ($file)"
   let failure = (try { check-formula $file $invalid; "" } catch {|err| $err.msg })
   assert-true ($failure == $"ASSERTION FAILED: ($reason)") $"expected '($reason)', got '($failure)'"
+}
+
+def test-livecheck-regex [text: string, pattern: string] {
+  let rule = '^regex\b'
+  let scope = "livecheck do"
+  let lf = ($text | str replace -a "\r\n" "\n")
+  let crlf = ($lf | str replace -a "\n" "\r\n")
+  let padded = ($lf | edit-formula $rule {|line| $"($line) \t" } $scope)
+  for control in [$lf $crlf $padded] {
+    assert-true ((parse-formula $control | livecheck-regex) == $pattern) "whitespace changed the livecheck pattern"
+  }
+  print "PASS: LF, CRLF and trailing whitespace select the same livecheck pattern"
+
+  let loose = '    regex(/^v(.+)$/)'
+  for before in [true false] {
+    let changed = ($text | edit-formula $rule {|line|
+      let history = $"=begin historical rule\n($line)\n=end"
+      if $before { $"($history)\n($loose)" } else { $"($loose)\n($history)" }
+    } $scope)
+    let selected = (parse-formula $changed | livecheck-regex)
+    assert-true ($selected == '^v(.+)$') "historical regex masked the active rule"
+    let failure = (try { reject-livecheck-tag $selected "v1.0"; "" } catch {|err| $err.msg })
+    assert-true ($failure == "ASSERTION FAILED: livecheck must reject v1.0") "loose rule escaped tag validation"
+  }
+  print "PASS: a loose livecheck rule fails tag validation with history in either order"
+
+  let count_error = "expected one active livecheck regex"
+  $text | reject-formula $tap_formula $rule {|line| $"=begin historical rule\n($line)\n=end" } $count_error $scope
+  $text | reject-formula $tap_formula $rule {|line| $"# ($line)" } $count_error $scope
+  $text | reject-formula $tap_formula $rule {|line| $"($line)\n($line)" } $count_error $scope
+  $text | reject-formula $tap_formula $rule {|line| $line + "\n" + 'regex("bad")' } $count_error $scope
+  $text | reject-formula $tap_formula $rule {|line| 'regex("bad")' } "invalid livecheck regex declaration" $scope
+  $text | reject-formula $tap_formula '^livecheck do$' {|line| $"($loose)\n($line)" } "regex outside livecheck do"
+  for file in [$core_draft $gitstore] {
+    open --raw ($repo_root | path join $file)
+      | reject-formula $file '^def install$' {|line| $"($loose)\n($line)" } $"unexpected regex in ($file)"
+  }
+  print "PASS: only the tap allows one active regex inside livecheck do"
 }
 
 def fixture-release [version: string, digest: string] {
