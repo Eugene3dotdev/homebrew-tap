@@ -931,45 +931,138 @@ def test-retries [] {
 const tap_formula = "Formula/z3store.rb"
 const core_draft = "drafts/homebrew-core/Formula/z3store.rb"
 const gitstore = "Formula/gitstore.rb"
+const formula_blocks = ["def install" "livecheck do" "test do"]
+
+# Parse the two levels used by these formulae. Keep source indexes so a
+# fixture edit can target the same declaration without rewriting comments.
+def parse-formula [text: string] {
+  let lines = ($text | str replace -a "\r\n" "\n" | split row "\n")
+  mut active = []
+  mut comment = false
+  mut scope = "outside"
+  for row in ($lines | enumerate) {
+    if $comment {
+      if $row.item =~ '^=end(\s|$)' { $comment = false }
+      continue
+    }
+    if $row.item =~ '^=begin(\s|$)' {
+      $comment = true
+      continue
+    }
+    let code = ($row.item | str trim --left)
+    if $code == "" or ($code | str starts-with "#") { continue }
+
+    $active = ($active | append {index: $row.index, code: $code, scope: $scope})
+    if $code =~ '^class\b' {
+      assert-true ($scope == "outside") "unexpected formula class"
+      $scope = "class"
+    } else if $code in $formula_blocks {
+      assert-true ($scope == "class") "unclosed formula block"
+      $scope = $code
+    } else if $code == "end" {
+      assert-true ($scope not-in ["outside" "closed"]) "unmatched formula end"
+      $scope = if $scope == "class" { "closed" } else { "class" }
+    } else {
+      assert-true ($scope not-in ["outside" "closed"]) "code outside formula class"
+      assert-true ($code !~ '^(?:=end|end|def|test|livecheck)\b') "unsupported formula block syntax"
+    }
+  }
+  assert-true (not $comment) "unterminated formula comment"
+  assert-true ($scope == "closed") "unclosed formula block"
+  {lines: $lines, active: $active}
+}
+
+def check-formula [file: string, text: string] {
+  let active = (parse-formula $text | get active)
+  let class = if $file == $gitstore { "Gitstore" } else { "Z3store" }
+  assert-true ($active.0.code == $"class ($class) < Formula") $"invalid formula class in ($file)"
+  let blocks = ($active | where code in $formula_blocks | get code | sort)
+  let expected = if $file == $tap_formula { $formula_blocks } else { ["def install" "test do"] }
+  assert-true ($blocks == $expected) $"unexpected formula blocks in ($file)"
+  let install = ($active | where scope == "def install")
+  assert-true ($install.0.code =~ '^system "zig", "build",') $"missing Zig build in ($file)"
+
+  let stable = ($active | where code == "url :stable" | get scope)
+  let allowed = if $file == $tap_formula { ["livecheck do"] } else { [] }
+  assert-true ($stable == $allowed) $"invalid livecheck URL in ($file)"
+  let urls = ($active | where code =~ '^url\b' and code != "url :stable")
+  let hashes = ($active | where code =~ '^sha256\b')
+  assert-true (($urls | length) == 1 and $urls.0.scope == "class" and $urls.0.code =~ '^url "https://github\.com/Eugene3dotdev/z3store/archive/refs/tags/v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\.tar\.gz"$') $"noncanonical release URL in ($file)"
+  assert-true (($hashes | length) == 1 and $hashes.0.scope == "class" and $hashes.0.code =~ '^sha256 "[0-9a-f]{64}"$') $"invalid sha256 in ($file)"
+  let fields = ($active | where scope == "class" | get code)
+  assert-true ('depends_on "zig@0.16" => :build' in $fields) $"missing Zig pin in ($file)"
+  assert-true ($active | where code =~ '^license\b' | is-empty) $"unverified license in ($file)"
+
+  if $file == $gitstore {
+    let versions = ($active | where code =~ '^version\b')
+    assert-true (($versions | length) == 1 and $versions.0.scope == "class" and $versions.0.code == 'version "0.2.2"') "wrong gitstore version"
+    assert-true ($active | where code =~ '^head\b' | is-empty) "gitstore must only install its stable release"
+    assert-true ($urls.0.code == 'url "https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v0.2.2.tar.gz"') "wrong gitstore archive"
+    assert-true ($hashes.0.code == 'sha256 "c33fc5a6ea001b2d2027aa5d5457702724b6e3164871d375d08f2e697509ba27"') "wrong gitstore v0.2.2 sha256"
+    let legacy = ($fields | str join "\n")
+    assert-true ($legacy !~ '(?i)eugot' and $legacy =~ 'brew install eugene3dotdev/tap/z3store') "stale gitstore rename"
+    assert-true ('homepage "https://github.com/Eugene3dotdev/z3store"' in $fields) "wrong gitstore homepage"
+  }
+}
 
 def test-formulae [root?: path] {
   let root = ($root | default $repo_root)
   for file in [$tap_formula $core_draft $gitstore] {
-    let text = (open --raw ($root | path join $file))
-    let urls = ($text | lines | where $it =~ '^\s*url\b' and $it !~ '^\s*url :stable$')
-    let hashes = ($text | lines | where $it =~ '^\s*sha256\b')
-    assert-true (($urls | length) == 1 and $urls.0 =~ '^\s*url "https://github\.com/Eugene3dotdev/z3store/archive/refs/tags/v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\.tar\.gz"$') $"noncanonical release URL in ($file)"
-    assert-true (($hashes | length) == 1 and $hashes.0 =~ '^\s*sha256 "[0-9a-f]{64}"$') $"invalid sha256 in ($file)"
-    assert-true ($text =~ '(?m)^\s*depends_on "zig@0\.16" => :build$') $"missing Zig pin in ($file)"
-    assert-true ($text !~ '(?m)^\s*license\b') $"unverified license in ($file)"
-
-    let class = if $file == $gitstore { "Gitstore" } else { "Z3store" }
-    assert-true ($text =~ ('(?m)^class ' + $class + ' < Formula$') and $text =~ '(?m)^end$') $"invalid formula class in ($file)"
-    assert-true ($text =~ '(?m)^  def install\n    system "zig", "build",') $"missing Zig build in ($file)"
-    assert-true ($text =~ '(?m)^  test do$') $"missing formula test in ($file)"
+    check-formula $file (open --raw ($root | path join $file))
   }
-
-  let legacy = (open --raw ($root | path join $gitstore))
-  assert-true ($legacy !~ '(?m)^\s*head\b') "gitstore must only install its stable release"
-  assert-true ($legacy =~ '(?m)^\s*url "https://github\.com/Eugene3dotdev/z3store/archive/refs/tags/v0\.2\.2\.tar\.gz"$') "wrong gitstore archive"
-  assert-true ($legacy =~ '(?m)^\s*sha256 "c33fc5a6ea001b2d2027aa5d5457702724b6e3164871d375d08f2e697509ba27"$') "wrong gitstore v0.2.2 sha256"
-  assert-true ($legacy !~ '(?i)eugot' and $legacy =~ 'brew install eugene3dotdev/tap/z3store') "stale gitstore rename"
-  assert-true ($legacy =~ '(?m)^\s*homepage "https://github\.com/Eugene3dotdev/z3store"$') "wrong gitstore homepage"
 }
 
-def reject-formula [root: path, file: string, pattern: string, replacement: string, reason: string] {
-  let path = ($root | path join $file)
-  let valid = (open --raw $path)
-  $valid | str replace -r $pattern $replacement | save -f $path
-  let failure = (try { test-formulae $root; "" } catch {|err| $err.msg })
-  $valid | save -f $path
+def edit-formula [pattern: string, change: closure, scope: string = "class"] {
+  let source = (parse-formula $in)
+  let matches = ($source.active | where {|row| $row.scope == $scope and $row.code =~ $pattern })
+  assert-true (($matches | length) == 1) $"expected one active line in ($scope) matching ($pattern)"
+  let index = $matches.0.index
+  let replacement = (do $change ($source.lines | get $index))
+  $source.lines | update $index $replacement | str join "\n"
+}
+
+def reject-formula [file: string, pattern: string, change: closure, reason: string, scope: string = "class"] {
+  let valid = $in
+  let invalid = ($valid | edit-formula $pattern $change $scope)
+  assert-true ($invalid != ($valid | str replace -a "\r\n" "\n")) $"unchanged ($pattern) in ($file)"
+  let failure = (try { check-formula $file $invalid; "" } catch {|err| $err.msg })
   assert-true ($failure == $"ASSERTION FAILED: ($reason)") $"expected '($reason)', got '($failure)'"
 }
 
 def fixture-release [version: string, digest: string] {
   $in
-    | str replace -r '(?m)^  url ".*"$' $'  url "https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v($version).tar.gz"'
-    | str replace -r '(?m)^  sha256 ".*"$' $'  sha256 "($digest)"'
+    | edit-formula '^url "' {|line| $line | str replace -r '".*"$' $'"https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v($version).tar.gz"' }
+    | edit-formula '^sha256 "' {|line| $line | str replace -r '".*"$' $'"($digest)"' }
+}
+
+def assert-release [text: string, version: string, digest: string] {
+  let fields = (parse-formula $text | get active | where scope == "class" | get code)
+  assert-true ($'url "https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v($version).tar.gz"' in $fields and $'sha256 "($digest)"' in $fields) $"expected release v($version)"
+}
+
+def test-formula-edits [text: string, version: string, digest: string] {
+  # Put both kinds of history before the active fields. Exercise seeding
+  # and negative edits with the same CRLF input and mixed indentation.
+  let history = '  url "https://github.com/Eugene3dotdev/z3store/archive/refs/tags/v0.1.0.tar.gz"'
+  let sha = '  sha256 "1111111111111111111111111111111111111111111111111111111111111111"'
+  let comments = $"# ($history)\n# ($sha)\n=begin history\n($history)\n($sha)\n  license \"MIT\"\n=end"
+  let formatted = ($text
+    | edit-formula '^url "' {|line| $"($comments)\n ($line | str trim)" }
+    | edit-formula '^sha256 "' {|line| $"\t($line | str trim)" }
+    | str replace -a "\n" "\r\n")
+  check-formula $tap_formula $formatted
+  let bumped = ($formatted | fixture-release $version $digest)
+  check-formula $tap_formula $bumped
+  assert-release $bumped $version $digest
+  assert-true ($bumped | str contains $comments) "fixture changed historical fields"
+  $formatted | reject-formula $tap_formula '^url "' {|line| "" } $"noncanonical release URL in ($tap_formula)"
+  $formatted | reject-formula $tap_formula '^sha256 "' {|line| "" } $"invalid sha256 in ($tap_formula)"
+  for change in [{|line| "" } {|line| $"($line)\n($line)" }] {
+    let ambiguous = ($formatted | edit-formula '^url "' $change)
+    let failure = (try { $ambiguous | fixture-release $version $digest; "" } catch {|err| $err.msg })
+    assert-true ($failure =~ '^ASSERTION FAILED: expected one active line in class') "seeding needs exactly one active archive URL"
+  }
+  print "PASS: fixture edits preserve history and accept CRLF, spaces and tabs"
 }
 
 def test-tap-only-bump [] {
@@ -993,23 +1086,52 @@ def test-tap-only-bump [] {
   let tap = ($root | path join $tap_formula)
   let draft_path = ($root | path join $core_draft)
   let draft = (open --raw $draft_path)
-  assert-true (($draft | str contains '/v0.3.1.tar.gz') and ($draft | str contains $original)) "expected draft v0.3.1"
+  assert-release $draft "0.3.1" $original
+  test-formula-edits (open --raw $tap) "0.4.0" $upgrade
   let bumped = (open --raw $tap | fixture-release "0.4.0" $upgrade)
   $bumped | save -f $tap
-  assert-true (($bumped | str contains '/v0.4.0.tar.gz') and ($bumped | str contains $upgrade)) "tap should advance to v0.4.0"
+  assert-release $bumped "0.4.0" $upgrade
   assert-true ((open --raw $draft_path) == $draft) "draft should stay at v0.3.1"
   test-formulae $root
   print "PASS: tap v0.4.0 and separately pinned core draft v0.3.1"
 
+  let hide = {|line| $"=begin\n($line)\n=end" }
+  let remove = {|line| "" }
   for file in $files {
-    reject-formula $root $file '/refs/tags/v[0-9.]+' '/refs/heads/main' $"noncanonical release URL in ($file)"
-    reject-formula $root $file 'sha256 "[0-9a-f]{64}"' 'sha256 "bad"' $"invalid sha256 in ($file)"
-    reject-formula $root $file '(?m)^  depends_on "zig@0\.16" => :build$' '' $"missing Zig pin in ($file)"
-    reject-formula $root $file '  def install' "  license \"MIT\"\n  def install" $"unverified license in ($file)"
+    let text = (open --raw ($root | path join $file))
+    let url_error = $"noncanonical release URL in ($file)"
+    let sha_error = $"invalid sha256 in ($file)"
+    let zig_error = $"missing Zig pin in ($file)"
+    $text | reject-formula $file '^url "' {|line| $line | str replace -r '/refs/tags/v[0-9.]+' '/refs/heads/main' } $url_error
+    $text | reject-formula $file '^sha256 "' {|line| 'sha256 "bad"' } $sha_error
+    $text | reject-formula $file '^depends_on "zig@0\.16"' $remove $zig_error
+    $text | reject-formula $file '^def install$' {|line| $"  license \"MIT\"\n($line)" } $"unverified license in ($file)"
     print $"PASS: ($file) rejects non-tag sources, bad hashes, missing Zig pins and unverified licenses"
+
+    $text | reject-formula $file '^url "' $hide $url_error
+    $text | reject-formula $file '^sha256 "' $hide $sha_error
+    $text | reject-formula $file '^depends_on "zig@0\.16"' $hide $zig_error
+    $text | reject-formula $file '^end$' {|line| $"($line)\n=begin" } "unterminated formula comment"
+    print $"PASS: ($file) ignores inactive fields and rejects unterminated comments"
+
+    $text | reject-formula $file '^url "' {|line| $"($line)\n  url :stable" } $"invalid livecheck URL in ($file)"
+    $text | reject-formula $file '^end$' {|line| $"($line)\nend" } "unmatched formula end"
+    for scope in ["class" "def install" "test do"] {
+      $text | reject-formula $file '^end$' $remove "unclosed formula block" $scope
+    }
+    if $file == $tap_formula {
+      $text | reject-formula $file '^end$' $remove "unclosed formula block" "livecheck do"
+      $text | reject-formula $file '^livecheck do$' {|line| $"($line)\n  end\n($line)" } $"unexpected formula blocks in ($file)"
+    }
+    print $"PASS: ($file) rejects misplaced stable URLs and broken block boundaries"
   }
-  reject-formula $root $gitstore '  def install' "  head \"https://github.com/Eugene3dotdev/z3store.git\"\n  def install" "gitstore must only install its stable release"
-  print "PASS: deprecated gitstore rejects a development build"
+
+  let legacy = (open --raw ($root | path join $gitstore))
+  $legacy | reject-formula $gitstore '^def install$' {|line| $"  head \"https://github.com/Eugene3dotdev/z3store.git\"\n($line)" } "gitstore must only install its stable release"
+  for change in [$remove $hide {|line| 'version "0.9.9"' } {|line| $"($line)\n($line)" }] {
+    $legacy | reject-formula $gitstore '^version\b' $change "wrong gitstore version"
+  }
+  print "PASS: deprecated gitstore rejects a development build and requires one active version matching its archive"
 }
 
 def run-all [] {
