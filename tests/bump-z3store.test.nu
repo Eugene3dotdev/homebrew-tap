@@ -1,13 +1,14 @@
 # Stub-only behavior tests for scripts/bump-z3store.nu and .github/workflows/bump.yml.
 # Run with Nu 0.108.0 (the version pinned in .github/workflows/bump.yml):
 #   nu tests/bump-z3store.test.nu
+# Scratch files go under TMPDIR, which must allow executable stubs.
 
 let repo_root = ($env.FILE_PWD | path dirname)
 let bump_script = ($repo_root | path join "scripts" "bump-z3store.nu")
 let workflow_path = ($repo_root | path join ".github" "workflows" "bump.yml")
 let nu_bin = $nu.current-exe
 let nu_dir = ($nu_bin | path dirname)
-let stub_root = (mktemp -d -p $repo_root ".bump-test-stubs.XXXXXXXX")
+let stub_root = (mktemp -d -t "z3store-bump-test.XXXXXXXX" | path expand)
 let stub_bin = ($stub_root | path join "bin")
 
 const tap_formula = "Formula/z3store.rb"
@@ -293,6 +294,7 @@ def check-failed-read [name: string, fault: record] {
     assert-true ($result.stderr | str contains "failed with exit code 1") $"($name) must check status first: ($result.stderr)"
   }
   print $"PASS: ($name) stops before deleting or bumping"
+  $result.stderr | str trim
 }
 
 def test-read-failures [] {
@@ -305,6 +307,23 @@ def test-read-failures [] {
     {name: "missing-repo", data: '[[{"number":42,"title":"edit","base":{"ref":"main"},"head":{"ref":"branch"}}]]'}
   ] {
     check-failed-read $item.name {lookups: [pulls], code: 0, stdout: $item.data}
+  }
+
+  let ref = {ref: "refs/heads/bump-z3store-0.4.0"}
+  let pull = {number: 1, title: "x", base: {ref: "main"}, head: {ref: "x", repo: null}}
+  for item in [
+    [name lookup source data];
+    [ref-entry-string refs "gh api matching-refs" ["not-a-record"]]
+    [ref-object-string refs "gh api matching-refs" [($ref | insert object "not-a-record")]]
+    [ref-object-list refs "gh api matching-refs" [($ref | insert object [$other])]]
+    [ref-sha-record refs "gh api matching-refs" [($ref | insert object {sha: {nested: 1}})]]
+    [ref-sha-number refs "gh api matching-refs" [($ref | insert object {sha: 1})]]
+    [ref-sha-short refs "gh api matching-refs" [($ref | insert object {sha: "abc"})]]
+    [pull-head-string pulls "open pull requests" [[($pull | update head "not-a-record")]]]
+    [pull-repo-string pulls "open pull requests" [[($pull | update head.repo "not-a-record")]]]
+  ] {
+    let message = (check-failed-read $item.name {lookups: [$item.lookup], code: 0, stdout: ($item.data | to json --raw)})
+    assert-true ($message == $"unexpected response from ($item.source)") $"($item.name) must name the malformed response: ($message)"
   }
 
   let invalid_fields = {
@@ -823,7 +842,9 @@ def test-publication [] {
         assert-stopped $result
       } else {
         let expected = {formula: "eugene3dotdev/tap/z3store", tag: "v0.4.0", status: "release-pending", retry: "next-run"}
-        assert-true ($result.exit_code == 0 and $result.stderr == "") $"($item.name) should defer discovery"
+        assert-true ($result.exit_code == 0) $"($item.name) should defer discovery"
+        let warning = "::warning title=z3store release pending::v0.4.0 has no published stable release; the weekly schedule will retry"
+        assert-true (($result.stderr | str trim) == $warning) $"($item.name) must warn on the run page: ($result.stderr)"
         assert-true (($result.stdout | from json --strict) == $expected) "unexpected pending release fields"
         assert-true (($calls | length) == 3 and ($result.calls | first | get args.0) == "livecheck") "only discovery may defer"
       }
@@ -904,12 +925,16 @@ def test-retries [] {
   }
 
   let other = {number: 1, title: "z3store 0.4.0 compatibility notes", base: {ref: "main"}, head: {ref: "notes", repo: {full_name: "fork/tap"}}}
-  let exact = ($other | update title "z3store 0.4.0")
+  let titled = ($other | update title "z3store 0.4.0")
+  let exact = ($titled | update head.repo.full_name "Eugene3dotdev/homebrew-tap")
   let fork = ($other | update head.ref "bump-z3store-0.4.0")
   for item in [
     {name: "misleading-title", pr: $other}
     {name: "wrong-base", pr: ($exact | update base.ref "dev")}
     {name: "fork-head", pr: $fork}
+    {name: "fork-title", pr: $titled}
+    {name: "fork-title-and-head", pr: ($titled | update head.ref "bump-z3store-0.4.0")}
+    {name: "deleted-fork-title", pr: ($titled | update head.repo null)}
   ] {
     let input = ($dispatch | merge {STUB_PAGES: ([[$item.pr]] | to json --raw)})
     let result = (run-case $item.name $input)
@@ -1000,7 +1025,7 @@ def check-formula [file: string, text: string] {
   let expected = if $file == $tap_formula { $formula_blocks } else { ["def install" "test do"] }
   assert-true ($blocks == $expected) $"unexpected formula blocks in ($file)"
   let install = ($active | where scope == "def install")
-  assert-true ($install.0.code =~ '^system "zig", "build",') $"missing Zig build in ($file)"
+  assert-true (($install | get code) == ['system "zig", "build", *std_zig_args(release_mode: :safe)' "end"]) $"nonstandard Zig build in ($file)"
 
   let stable = ($active | where code == "url :stable" | get scope)
   let allowed = if $file == $tap_formula { ["livecheck do"] } else { [] }
@@ -1165,7 +1190,8 @@ def test-tap-only-bump [] {
     $text | reject-formula $file '^sha256 "' {|line| 'sha256 "bad"' } $sha_error
     $text | reject-formula $file '^depends_on "zig@0\.16"' $remove $zig_error
     $text | reject-formula $file '^def install$' {|line| $"  license \"MIT\"\n($line)" } $"unverified license in ($file)"
-    print $"PASS: ($file) rejects non-tag sources, bad hashes, missing Zig pins and unverified licenses"
+    $text | reject-formula $file '^system "zig"' {|line| '    system "zig", "build", "--prefix", prefix' } $"nonstandard Zig build in ($file)" "def install"
+    print $"PASS: ($file) rejects non-tag sources, bad hashes, nonstandard builds, missing Zig pins and unverified licenses"
 
     $text | reject-formula $file '^url "' $hide $url_error
     $text | reject-formula $file '^sha256 "' $hide $sha_error
@@ -1322,7 +1348,7 @@ def run-all [] {
   let r11t = (run-case "open-pr-by-title" {
     DISPATCH_TAG: "v0.4.0"
     DISPATCH_VERSION: "0.4.0"
-    STUB_PAGES: '[[{"number":43,"title":"z3store 0.4.0","base":{"ref":"main"},"head":{"ref":"release","repo":null}}]]'
+    STUB_PAGES: '[[{"number":43,"title":"z3store 0.4.0","base":{"ref":"main"},"head":{"ref":"release","repo":{"full_name":"Eugene3dotdev/homebrew-tap"}}}]]'
     STUB_MATCHING_REFS_JSON: '[{"ref":"refs/heads/bump-z3store-0.4.0"}]'
   })
   assert-true ($r11t.exit_code == 0) $"open-pr-by-title must exit 0, stderr: ($r11t.stderr)"

@@ -14,7 +14,7 @@ class Gitstore < Formula
   conflicts_with "z3store", because: "both install store managers for the same data layout"
 
   def install
-    system "zig", "build", "-Doptimize=ReleaseSafe", "--prefix", prefix
+    system "zig", "build", *std_zig_args(release_mode: :safe)
   end
 
   test do

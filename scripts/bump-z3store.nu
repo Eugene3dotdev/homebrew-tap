@@ -127,7 +127,9 @@ def upstream-json [path: string, source: string] {
 
 def gh-list [source: string, valid: closure] {
   let rows = ($in | checked-json $source)
-  if ($rows | describe --detailed).type != "list" or not ($rows | all $valid) {
+  # A wrong nested type can raise inside the predicate. Report it by source.
+  let ok = try { ($rows | describe --detailed).type == "list" and ($rows | all $valid) } catch { false }
+  if not $ok {
     error make { msg: $"unexpected response from ($source)" }
   }
   $rows
@@ -302,9 +304,11 @@ def check-branch [version: string, dry_run: bool] {
     }
   )
   if ($pages | is-empty) { error make { msg: "missing pull request page" } }
+  # Anyone can open a fork PR with this title. Only a branch in the tap itself
+  # can mark the bump as already open.
   for pr in ($pages | flatten) {
-    if $pr.base.ref != "main" { continue }
-    if $pr.title == $title or ($pr.head.ref == $branch and $pr.head.repo?.full_name? == $tap) {
+    if $pr.base.ref != "main" or $pr.head.repo?.full_name? != $tap { continue }
+    if $pr.title == $title or $pr.head.ref == $branch {
       print $"PR already open for ($title)"
       exit 0
     }
@@ -317,7 +321,10 @@ def check-branch [version: string, dry_run: bool] {
       ^gh api $"repos/($tap)/git/matching-refs/heads/($branch)" --hostname github.com | complete
     }
     | gh-list "gh api matching-refs" { |entry|
-      ($entry.ref? | describe) == "string" and ($entry.ref | str starts-with $exact_ref)
+      let object = $entry.object?
+      (($entry.ref? | describe) == "string" and ($entry.ref | str starts-with $exact_ref) and
+        ($object | describe --detailed).type in ["nothing" "record"] and
+        ($object.sha? == null or (($object.sha | describe) == "string" and $object.sha =~ $commit_pattern)))
     }
     | where ref == $exact_ref
   )
@@ -375,6 +382,8 @@ def prepare-bump [tap_auth: record, dry_run: bool] {
   let commit = if $upgrade or not $discovery {
     let release = (published-release $tag $discovery)
     if $release == null {
+      # Surface repeated deferrals on the run page. Stdout stays JSON.
+      print -e $"::warning title=z3store release pending::($tag) has no published stable release; the weekly schedule will retry"
       print ({formula: $formula, tag: $tag, status: "release-pending", retry: "next-run"} | to json --raw)
       exit 0
     }
