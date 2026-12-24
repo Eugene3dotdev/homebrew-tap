@@ -6,6 +6,10 @@ const tap = "Eugene3dotdev/homebrew-tap"
 const commit_pattern = '\A[0-9a-f]{40}\z'
 const formula = "eugene3dotdev/tap/z3store"
 const stable_version = '\A(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\z'
+# Bound every anonymous read and connect directly, whatever the caller's proxy.
+const curl_limits = [
+  "--connect-timeout" "30" "--max-time" "120" "--max-redirs" "10" "--noproxy" "*"
+]
 
 # A tool may already have shortened, encoded or folded a credential. Never
 # copy arbitrary failure text or failed stdout into a workflow diagnostic.
@@ -15,6 +19,7 @@ def failure-message [source: string, result: record] {
   let reasons = [
     'HTTP [45][0-9]{2}(?: forbidden)?' '503 Service Unavailable' 'returned error: [45][0-9]{2}'
     'source digest mismatch' 'could not resolve host' 'connection timed out'
+    'pull requests (?:are|might be) duplicates' 'Duplicate PRs must not be opened'
   ]
   # Discard even a split header name and its continuations before extracting
   # the reason. A credential can itself contain a plausible HTTP status.
@@ -118,7 +123,7 @@ def checked-json [source: string] {
 }
 
 def public-get [url: string] {
-  ^curl -q --fail --silent --show-error --location --proto "=https" $url | complete
+  ^curl -q --fail --silent --show-error --location --proto "=https" ...$curl_limits $url | complete
 }
 
 def upstream-json [path: string, source: string] {
@@ -197,6 +202,11 @@ def verify-checksums [tag: string, commit: string] {
       error make { msg: $"no provenance attestations for ($tag)" }
     }
     for entry in $entries {
+      if ($entry | describe --detailed).type != "record" or (
+        ($entry.bundle_url? | default "" | describe) != "string"
+      ) {
+        error make { msg: "invalid attestation entry" }
+      }
       let bundle = (attestation-bundle $entry)
       if ($bundle | describe --detailed).type != "record" {
         error make { msg: "invalid attestation bundle" }
@@ -229,7 +239,7 @@ def published-release [tag: string, discovery: bool] {
   # Git tags can precede publication. Read curl's final HTTP status separately
   # from the body, and check transport success before interpreting either.
   let url = $"https://api.github.com/repos/($upstream)/releases/tags/($tag)"
-  let stdout = (^curl -q --silent --show-error --proto "=https" --write-out "\\n%{http_code}" $url
+  let stdout = (^curl -q --silent --show-error --proto "=https" --write-out "\\n%{http_code}" ...$curl_limits $url
     | complete | checked "GitHub Release")
   let response = ($stdout
     | parse --regex '(?s)\A(?<body>.*)\n(?<status>[0-9]{3})\z' | get -o 0)
@@ -305,9 +315,10 @@ def check-branch [version: string, dry_run: bool] {
   )
   if ($pages | is-empty) { error make { msg: "missing pull request page" } }
   # Anyone can open a fork PR with this title. Only a branch in the tap itself
-  # can mark the bump as already open.
+  # can mark the bump as already open. GitHub names ignore case.
   for pr in ($pages | flatten) {
-    if $pr.base.ref != "main" or $pr.head.repo?.full_name? != $tap { continue }
+    let repo = ($pr.head.repo?.full_name? | default "")
+    if $pr.base.ref != "main" or $repo !~ ('(?i)\A' + $tap + '\z') { continue }
     if $pr.title == $title or $pr.head.ref == $branch {
       print $"PR already open for ($title)"
       exit 0
@@ -420,11 +431,16 @@ def main [
   ]
   hide-env -i HOMEBREW_TAP_BUMP_TOKEN GH_TOKEN GITHUB_TOKEN HOMEBREW_GITHUB_API_TOKEN Z3STORE_READ_TOKEN
   hide-env -i GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+  # curl, gh and brew honor these, so a proxy could receive tap credentials.
+  hide-env -i HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
   let tap_auth = {GH_TOKEN: $bump_token, HOMEBREW_GITHUB_API_TOKEN: $bump_token}
   try {
     let source = (prepare-bump $tap_auth $dry_run)
     let flags = if $dry_run { ["--dry-run"] } else { [] }
     # bump.yml updates only the tap. Refresh the separately pinned core draft at submission.
+    # check-branch owns duplicate detection. Homebrew 7.0.22 only warns about
+    # duplicate PRs in a third-party tap. failure-message still names that
+    # error in case another version stops the bump.
     let bump = (with-env $tap_auth {
       ^brew bump-formula-pr --no-browse --no-fork ...$flags --url $source.url --sha256 $source.digest $formula
         | complete

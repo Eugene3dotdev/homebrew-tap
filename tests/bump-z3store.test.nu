@@ -15,6 +15,10 @@ const tap_formula = "Formula/z3store.rb"
 const commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 const other = "1111111111111111111111111111111111111111"
 const existing_ref = '[{"ref":"refs/heads/bump-z3store-0.4.0","object":{"type":"commit","sha":"1111111111111111111111111111111111111111"}}]'
+const curl_limits = ["--connect-timeout" "30" "--max-time" "120" "--max-redirs" "10" "--noproxy" "*"]
+const proxy_names = [
+  HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
+]
 
 # Two blocks exercise the real gzip and git get-tar-commit-id readers. Git
 # records a global PAX header (type g at offset 156) with a commit comment.
@@ -54,6 +58,11 @@ def record-call [cmd: string, args: list] {
     read_token_absent: ($env.Z3STORE_READ_TOKEN? == null)
     tap_auth: ($gh == "stub-bump-token" and $brew == "stub-bump-token")
     anonymous: ([$gh $brew $env.GITHUB_TOKEN? $env.HOMEBREW_TAP_BUMP_TOKEN?] | all {|t| $t | is-empty })
+    # Each fixture value carries its own variable name.
+    proxies: ([
+      $env.HTTP_PROXY? $env.HTTPS_PROXY? $env.ALL_PROXY? $env.NO_PROXY?
+      $env.http_proxy? $env.https_proxy? $env.all_proxy? $env.no_proxy?
+    ] | compact | uniq)
   }
   $"($record | to json --raw)\n" | save --append $env.STUB_LOG
 }
@@ -131,13 +140,16 @@ def --wrapped main [...args] {
 
   let curl_src = $preamble + '
 def --wrapped main [...args] {
+  # Older Nu parses numeric script arguments as integers.
+  let args = ($args | each {|arg| $arg | into string })
   record-call "curl" $args
   let url = ($args | last | into string)
   let api = "https://api.github.com/repos/Eugene3dotdev/z3store"
   let web = "https://github.com/Eugene3dotdev/z3store"
   let digest = ("fixture\n" | hash sha256)
+  let limits = ($env.STUB_CURL_LIMITS | from json)
   if ($url | str starts-with $"($api)/releases/tags/") {
-    if ($args | drop) != ["-q" "--silent" "--show-error" "--proto" "=https" "--write-out" "\\n%{http_code}"] { exit 2 }
+    if ($args | drop) != ["-q" "--silent" "--show-error" "--proto" "=https" "--write-out" "\\n%{http_code}" ...$limits] { exit 2 }
     let release = {
       tag_name: ($url | path basename)
       target_commitish: "main"
@@ -148,7 +160,7 @@ def --wrapped main [...args] {
     respond "release" ($release | to json --raw)
     return
   }
-  if ($args | drop) != ["-q" "--fail" "--silent" "--show-error" "--location" "--proto" "=https"] { exit 2 }
+  if ($args | drop) != ["-q" "--fail" "--silent" "--show-error" "--location" "--proto" "=https" ...$limits] { exit 2 }
   if ($url | str starts-with $"($api)/commits/refs/tags/") {
     respond "tag" ({sha: $env.STUB_TAG_COMMIT} | to json --raw)
   } else if ($url | str starts-with $"($web)/releases/download/") and ($url | str ends-with "/SHA256SUMS") {
@@ -202,6 +214,7 @@ def run-case [
     STUB_TAG_COMMIT: $commit
     STUB_ARCHIVE: ($stub_root | path join "release.gz")
     STUB_CURL_EXIT: "0"
+    STUB_CURL_LIMITS: ($curl_limits | to json --raw)
     TMPDIR: $stub_root
     GITHUB_REPOSITORY: "Eugene3dotdev/homebrew-tap"
     GITHUB_EVENT_NAME: "repository_dispatch"
@@ -221,7 +234,8 @@ def run-case [
     INPUT_COMMIT: $commit
     DRY_RUN: "false"
   }
-  let merged = ($base_env | merge $extra_env)
+  let proxies = ($proxy_names | reduce -f {} {|name, acc| $acc | insert $name $"http://($name).invalid:9" })
+  let merged = ($base_env | merge $proxies | merge $extra_env)
 
   let res = (with-env $merged {
     if $workflow {
@@ -243,6 +257,7 @@ def run-case [
   for call in $calls {
     if not $call.default_host { error make { msg: $"($name) passed GH_HOST to ($call.cmd)" } }
     if not $call.enterprise_absent { error make { msg: $"($name) passed enterprise credentials to ($call.cmd)" } }
+    if $call.proxies != [] { error make { msg: $"($name) passed proxies to ($call.cmd) ($call.args.0): ($call.proxies | str join ' ')" } }
     if $call.cmd == "gh" {
       if not $call.isolated or ($call.config | path exists) {
         error make { msg: $"($name) must use an empty disposable gh config directory" }
@@ -801,6 +816,20 @@ def test-publication [] {
     print "PASS: missing or invalid attestation data stops schedule and repository_dispatch"
   }
 
+  for item in [
+    [name payload];
+    [string-entry '{"attestations":["bad"]}']
+    [numeric-url '{"attestations":[{"bundle_url":123}]}']
+    [late-string-entry '{"attestations":[{"bundle":{"proof":1}},"bad"]}']
+  ] {
+    let fault = {lookups: [attestations], code: 0, stdout: $item.payload}
+    let result = (run-case $item.name ($dispatch | merge {STUB_FAULT: ($fault | to json --raw)}))
+    assert-stopped $result
+    assert-true (($result.stderr | str trim) == "invalid attestation entry") $"($item.name) must name the bad entry: ($result.stderr)"
+    assert-true (glob ($stub_root | path join "z3store-release.*") | is-empty) $"($item.name) left scratch directories"
+    print $"PASS: ($item.name) reports an invalid attestation entry and cleans up"
+  }
+
   let published = {tag_name: "v0.4.0", published_at: "2026-12-01T00:00:00Z", draft: false, prerelease: false}
   for item in [
     [name change valid];
@@ -953,9 +982,56 @@ def test-retries [] {
     print $"PASS: exact title after ($count) results skips the bump"
   }
 
+  let lowercase = ($exact | update head.repo.full_name "eugene3dotdev/homebrew-tap")
+  for pr in [$lowercase ($lowercase | update title "edited" | update head.ref "bump-z3store-0.4.0")] {
+    let result = (run-case "lowercase-tap" ($dispatch | merge {STUB_PAGES: ([[$pr]] | to json --raw)}))
+    let calls = (call-summary $result.calls)
+    assert-true ($result.exit_code == 0 and ($result.stdout | str contains "PR already open")) $"lowercase tap name must count as tap-owned: ($calls)"
+    assert-true (not ($calls | any {|c| $c =~ 'bump-formula-pr' })) $"lowercase tap PR was bumped again: ($calls)"
+  }
+  print "PASS: tap ownership ignores case for both the title and the bump branch"
+
   let failure = (run-case "bump-failure" ($dispatch | merge {STUB_FAULT: '{"lookups":["bump"],"code":37}'}))
   assert-true ($failure.exit_code == 37) $"bump exit code lost: ($failure.exit_code)"
   print "PASS: Homebrew failure reaches the caller"
+}
+
+# Homebrew 7.0.22 only warns about duplicate PRs in a third-party tap. If
+# another version stops the bump, the log must name the reason safely.
+def test-duplicate-pr [] {
+  let dispatch = {DISPATCH_TAG: "v0.4.0", DISPATCH_VERSION: "0.4.0"}
+  let pr = "z3store 0.4.0 stub-bump-token https://github.com/Eugene3dotdev/homebrew-tap/pull/7"
+  let advice = "Duplicate PRs must not be opened.\nManually open these PRs if you are sure that they are not duplicates (and tell us that in the PR)."
+  for item in [
+    [name stderr reason];
+    [exact $"Error: These open pull requests are duplicates:\n($pr) HTTP 403\n($advice)" "pull requests are duplicates"]
+    [possible $"Error: These open pull requests might be duplicates:\n($pr)\n($advice)" "pull requests might be duplicates"]
+    [advice-only $"Error: ($advice)\nstale-gh-token" "Duplicate PRs must not be opened"]
+    [folded-header $"Authorization: Bearer stub-bump-token\r\n\tstale-gh-token\nError: ($advice)" "Duplicate PRs must not be opened"]
+  ] {
+    let fault = {lookups: [bump], code: 1, stdout: "stub-bump-token", stderr: $item.stderr}
+    let result = (run-case $"duplicate-($item.name)" ($dispatch | merge {STUB_FAULT: ($fault | to json --raw)}) --workflow)
+    let bump = ($result.calls | last | get args)
+    assert-true ($bump.0 == "bump-formula-pr" and "--force" not-in $bump) $"bump must not pass --force: ($bump)"
+    let checks = ($result.calls | where {|c| $c.cmd == "gh" and $c.args.0 == "api" })
+    assert-true (($checks | length) == 2) "both tap checks must precede the bump"
+    assert-true ($result.exit_code == 1 and $result.stdout == "") $"($item.name) leaked output or lost status"
+    let expected = $"brew bump-formula-pr failed with exit code 1 ($item.reason) [redacted]"
+    assert-true (($result.stderr | str trim) == $expected) $"($item.name) must name the duplicate PR safely: ($result.stderr)"
+    print $"PASS: ($item.name) duplicate PR error is named without its title, link or tokens"
+  }
+}
+
+def test-network-limits [] {
+  let result = (run-case "network-limits" {GITHUB_EVENT_NAME: "schedule"})
+  let reads = ($result.calls | where cmd == "curl")
+  for call in $reads {
+    assert-true (($call.args | drop | last 8) == $curl_limits) $"unbounded curl call: ($call.args)"
+  }
+  assert-true ($result.exit_code == 0 and ($reads | length) == 6) $"expected six bounded reads: ($result.stderr)"
+  # run-case rejects proxy settings in each of these calls.
+  assert-true (($result.calls | get cmd | uniq | sort) == [brew curl gh]) "must exercise every network command"
+  print "PASS: curl is bounded and direct, and curl, gh and brew inherit no proxy settings"
 }
 
 const core_draft = "drafts/homebrew-core/Formula/z3store.rb"
@@ -1515,6 +1591,8 @@ def run-all [] {
   test-read-token
   test-output-limit
   test-retries
+  test-duplicate-pr
+  test-network-limits
   test-read-failures
   test-stable-tags
 }
