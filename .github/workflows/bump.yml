@@ -1,0 +1,94 @@
+# Opens a version-bump PR for Formula/z3store.rb (TEO-1342).
+#
+# Triggers:
+#   repository_dispatch z3store-release-published  {tag, version}  sent by
+#     Eugene3dotdev/z3store .github/workflows/release.yml after a release
+#   workflow_dispatch  tag input (blank = ask livecheck)
+#   schedule           weekly livecheck fallback for a missed dispatch
+#
+# Authentication and repository assumptions:
+#   - Requires repository secret `HOMEBREW_TAP_BUMP_TOKEN` (fine-grained PAT or
+#     GitHub App token scoped to Eugene3dotdev/homebrew-tap with
+#     `Contents: write` and `Pull requests: write`). Using a dedicated token
+#     avoids depending on the repository setting "Allow GitHub Actions to
+#     create and approve pull requests" required for `GITHUB_TOKEN`, and fails
+#     closed with an actionable error when the secret is absent.
+#   - Remaining repo-setting assumptions:
+#     1. `HOMEBREW_TAP_BUMP_TOKEN` is configured, unexpired, and granted
+#        `Contents: write` and `Pull requests: write` on this repository.
+#     2. Branch rulesets allow the token actor to create and delete
+#        `bump-z3store-*` branches (for orphaned-branch retry cleanup) and to
+#        open pull requests targeting `main`.
+#     3. Upstream Eugene3dotdev/z3store has `HOMEBREW_TAP_DISPATCH_TOKEN`
+#        configured to send `repository_dispatch` events to this repository.
+#     4. Pull requests opened with a PAT or App token can trigger `pull_request`
+#        workflows on this tap if any are added later.
+#
+# Steps run in Nu (installed by jdx/mise-action); brew needs no bash step of
+# its own. The formula fetches a tag archive, so the bump uses
+# `--version`: brew rewrites the URL and recomputes sha256 itself.
+name: bump z3store
+
+on:
+  repository_dispatch:
+    types: [z3store-release-published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (vX.Y.Z); blank asks livecheck"
+        required: false
+        type: string
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions: {}
+
+concurrency:
+  group: bump-z3store
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    name: bump-formula-pr
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read # checkout only; push and PR creation use HOMEBREW_TAP_BUMP_TOKEN
+    steps:
+      # Clones this public tap into the workspace and links it as
+      # eugene3dotdev/tap. Omit `token` and `brew-gh-api-token` so
+      # setup-homebrew never exports the write secret to GITHUB_ENV or writes a
+      # global git credential; earlier steps (including Nu installation) run
+      # with read-only GITHUB_TOKEN only.
+      - name: Set up Homebrew
+        uses: Homebrew/actions/setup-homebrew@c262868c096d909fc278daa87ed9772967331ea3 # 2026.11.02.1
+
+      # Pin mise explicitly (verified against jdx/mise release v2026.12.0) so
+      # the binary version is not selected at runtime.
+      - name: Install Nu
+        uses: jdx/mise-action@b44d12e7d0d8ee7461bb893e1b1993500433185b # v5.2.7
+        with:
+          version: "2026.12.0"
+          cache: false
+          mise_toml: |
+            [tools]
+            nu = "0.108.0"
+
+      # Scope the write secret strictly to this step's env. Homebrew 7.0.12
+      # authenticates HTTPS pushes (`--no-fork`) and PR creation from
+      # HOMEBREW_GITHUB_API_TOKEN (Library/Homebrew/bump.rb), and `gh` uses
+      # GH_TOKEN. scripts/bump-z3store.nu fails closed if the secret is absent.
+      - name: Bump formula
+        shell: nu {0}
+        env:
+          HOMEBREW_TAP_BUMP_TOKEN: ${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_BUMP_TOKEN }}
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
+          HOMEBREW_GIT_NAME: github-actions[bot]
+          HOMEBREW_GIT_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+          DISPATCH_TAG: ${{ github.event.client_payload.tag }}
+          DISPATCH_VERSION: ${{ github.event.client_payload.version }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: ^nu scripts/bump-z3store.nu
