@@ -8,16 +8,13 @@ class Z3store < Formula
 
   head "https://github.com/Eugene3dotdev/z3store.git", branch: "main"
 
-  depends_on "zig" => :build
+  # z3store is written for Zig 0.16, and Homebrew's `zig` is newer.
+  depends_on "zig@0.16" => :build
 
   conflicts_with "gitstore", because: "both install store managers for the same data layout"
 
   def install
-    zig_version = Utils.safe_popen_read("zig", "version").strip
-    odie "z3store requires Zig 0.16.x; found #{zig_version}" unless zig_version.start_with?("0.16.")
-
-    system "zig", "build", "-Doptimize=ReleaseSafe"
-    bin.install "zig-out/bin/zt"
+    system "zig", "build", *std_zig_args(release_mode: :safe)
   end
 
   test do
